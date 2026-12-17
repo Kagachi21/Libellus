@@ -17,6 +17,7 @@ pub mod page_paint;
 pub mod palette;
 pub mod shell;
 pub mod startup_error;
+pub mod studio;
 pub mod tabs;
 pub mod text_layer;
 pub mod viewer;
@@ -28,11 +29,12 @@ use crate::state::{AppState, Screen};
 
 pub fn show(ctx: &egui::Context, state: &mut AppState, viewer: &mut ViewerState) {
     // `screen` returns an owned value, so the match does not hold a borrow on
-    // `state` while an arm takes `&mut state`.
+    // `state` while an arm takes `&mut state`. Both the home state and the
+    // workspace are drawn inside the studio shell, so the sidebar and topbar
+    // stay put while a document opens.
     match state.screen() {
         Screen::StartupError(reason) => startup_error::show(ctx, &reason),
-        Screen::Home => home::show(ctx, state),
-        Screen::Workspace => shell::show(ctx, state, viewer),
+        Screen::Home | Screen::Workspace => studio::show(ctx, state, viewer),
     }
 
     palette::show(ctx, state);

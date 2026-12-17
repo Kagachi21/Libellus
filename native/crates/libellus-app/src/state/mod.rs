@@ -60,7 +60,7 @@ use crate::input::commands::{self, Availability, CommandContext, CommandId};
 use crate::state::prefs::Settings;
 use crate::state::ui::{
     AssistantOperation, DocumentToolsSection, FindHit, MarkCapture, MarkKind, Modal, Mode,
-    OverlayKind, ToolKind, UiState,
+    OverlayKind, ToolKind, UiState, View,
 };
 use crate::ui::dialogs::crop;
 use crate::ui::tabs::{StagedMarks, Tab, TabId, Tabs};
@@ -501,6 +501,43 @@ impl AppState {
         self.ui.overlay.pages = pages.join(",");
         self.ui.overlay.notice = None;
         self.ui.open_modal(Modal::Overlay, focus);
+    }
+
+    /// Switches the studio sidebar's view.
+    pub fn show_view(&mut self, view: View) {
+        self.ui.studio.view = view;
+        self.ui.studio.toast = None;
+    }
+
+    /// Opens the overlay dialog with one kind preselected.
+    pub fn open_overlay_kind(&mut self, kind: OverlayKind) {
+        self.ui.overlay.kind = kind;
+        self.ui.overlay.font_size = kind.default_font_size().to_string();
+        self.open_overlay(None);
+    }
+
+    /// Opens document tools at one section.
+    pub fn open_document_tools_section(&mut self, section: DocumentToolsSection) {
+        self.ui.document_tools.section = section;
+        self.open_document_tools(None);
+    }
+
+    /// Flips between the light and dark themes from the topbar button.
+    pub fn toggle_theme(&mut self) {
+        let dark = crate::theme::is_dark(self.prefs.theme);
+        self.prefs.theme = if dark {
+            crate::state::prefs::ThemeChoice::Light
+        } else {
+            crate::state::prefs::ThemeChoice::Dark
+        };
+    }
+
+    /// Opens a recent file, or reports why it cannot be opened.
+    pub fn open_path(&mut self, path: &Path) {
+        if let Err(notice) = self.queue_open(path) {
+            self.ui.notice = Some(notice.clone());
+            self.ui.studio.toast = Some(notice);
+        }
     }
 
     fn tool_default_dir(&self) -> PathBuf {

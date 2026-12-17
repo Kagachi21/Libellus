@@ -1,29 +1,15 @@
 //! The design tokens, and the one function that installs them into egui.
 //!
-//! Every colour in the product is a `const Color32` here. That is a rule with a
-//! reason rather than a style preference: with the values in one file a reviewer
-//! can compare them against `src/styles/tokens.css` — the shipped product's own
-//! token file — and see that the two products are the same design. A hex literal
-//! anywhere else means one of them has drifted, so a grep for one is the check
-//! (`native/docs/PLAN.md` T-33 acceptance 6).
+//! The values come from the Libellus UI design (`Libellus.html`): a violet
+//! primary (`#6C5CE7`) with a teal accent (`#00B894`), soft lavender surfaces,
+//! 8/12/16/24 px radii, and a dark theme on a deep indigo ground. Every colour
+//! in the product is a `const Color32` here, so a hex literal anywhere else
+//! means one of them has drifted.
 //!
-//! Two tokens are not negotiable. The page surface is `#FFFFFF` in both themes
-//! (`src/styles/viewer.css` opens with that sentence, and PRD v1.0 B-8 gives the
-//! reason: a PDF is a piece of paper, so tinting it is a lie about the document),
-//! and there is no emoji font family at all — a coloured glyph in a toolbar is the
-//! single most visible way for this interface to look generated
-//! (`native/docs/ADR.md` ADR-13, "the emoji font removal is a hard requirement").
-//!
-//! The radii are three, not two: `src/styles/tokens.css` carries a 2 px focus
-//! radius beside the 4 px control and 8 px panel radii, while `docs/PRD.md` §10
-//! admits only the latter two. The token file is what the shipped product draws
-//! with, so it wins here and the difference is reported rather than hidden.
+//! The page surface stays `#FFFFFF` in both themes: a PDF is a piece of paper,
+//! so tinting it is a lie about the document.
 
-// A token table is allowed to hold a token nothing reads yet: `PAGE` is required by
-// PRD v1.0 B-8 and consumed by the page painter that arrives with T-34, and
-// `RADIUS_FOCUS` is the focus ring's own radius, which egui derives from the
-// control's until a painter draws it. Without this, a build of this crate would
-// report every one of them as dead code, which is true and not a defect.
+// A token table is allowed to hold a token nothing reads yet.
 #![allow(dead_code)]
 
 use eframe::egui::{self, Color32, Stroke, Vec2};
@@ -34,12 +20,10 @@ use crate::state::prefs::ThemeChoice;
 // Scale
 // ---------------------------------------------------------------------------
 
-/// The hairline. One physical pixel at any scale is the painter's problem; this
-/// is the logical width a border is specified at.
+/// The hairline.
 pub const HAIRLINE: f32 = 1.0;
 
-/// The four-pixel unit and the seven permitted multiples of it
-/// (`docs/PRD.md` §10: "any value outside this set is a defect").
+/// The four-pixel unit and the seven permitted multiples of it.
 pub const SPACE_1: f32 = 4.0;
 pub const SPACE_2: f32 = 8.0;
 pub const SPACE_3: f32 = 12.0;
@@ -48,46 +32,40 @@ pub const SPACE_5: f32 = 24.0;
 pub const SPACE_6: f32 = 32.0;
 pub const SPACE_7: f32 = 48.0;
 
-/// The three radii, in the unit `egui::CornerRadius` takes.
-///
-/// [VERIFY] egui 0.31 renamed `Rounding` to `CornerRadius` and moved it from
-/// `f32` to `u8`; `apply` below sets `widgets.*.corner_radius` with it. If the
-/// pinned version predates that rename, change the five assignments in `apply` to
-/// `widgets.*.rounding = egui::Rounding::same(RADIUS_CONTROL as f32)` and leave
-/// these constants alone.
-pub const RADIUS_FOCUS: u8 = 2;
-pub const RADIUS_CONTROL: u8 = 4;
-pub const RADIUS_PANEL: u8 = 8;
+/// The radii from the design: 8 / 12 / 16 / 24.
+pub const RADIUS_SM: u8 = 8;
+pub const RADIUS_MD: u8 = 12;
+pub const RADIUS_LG: u8 = 16;
+pub const RADIUS_XL: u8 = 24;
 
-/// The focus ring, from `docs/PRD.md` §7.4: 2 px solid accent, 3:1 minimum
-/// contrast, never removed.
+pub const RADIUS_FOCUS: u8 = 8;
+pub const RADIUS_CONTROL: u8 = 8;
+pub const RADIUS_PANEL: u8 = 16;
+
+/// The focus ring width: 2 px solid accent, never removed.
 pub const FOCUS_RING_WIDTH: f32 = 2.0;
 
-/// Motion, in milliseconds. PRD v1.0 §10 permits 120-150 and forbids anything
-/// longer; 120 is the floor of that range because a page turn is not an
-/// animation.
+/// Motion, in milliseconds.
 pub const MOTION_MS: u64 = 120;
 
-/// Type sizes on the 4 px-derived scale of `docs/PRD.md` §10.
+/// Type sizes.
 pub const TYPE_SMALL: f32 = 11.0;
 pub const TYPE_TAB: f32 = 12.0;
 pub const TYPE_UI: f32 = 13.0;
 pub const TYPE_BODY: f32 = 14.0;
 pub const TYPE_HEADING: f32 = 20.0;
-/// The wordmark's size, from `src/styles/tokens.css` (`--text-28`). The PRD's type
-/// row stops at 20 px, and the wordmark is the one place the shipped product goes
-/// above it.
+pub const TYPE_TITLE: f32 = 24.0;
+/// The wordmark's size.
 pub const TYPE_DISPLAY: f32 = 28.0;
 
-/// The page surface, in both themes. See the module note.
+/// The page surface, in both themes.
 pub const PAGE: Color32 = Color32::from_rgb(0xFF, 0xFF, 0xFF);
 
 // ---------------------------------------------------------------------------
 // Palette
 // ---------------------------------------------------------------------------
 
-/// One theme's colours, named the way `src/styles/tokens.css` names them so the
-/// two files can be read side by side.
+/// One theme's colours, named the way the design's CSS variables name them.
 pub struct Palette {
     pub dark: bool,
     pub bg: Color32,
@@ -98,56 +76,66 @@ pub struct Palette {
     pub text: Color32,
     pub text_muted: Color32,
     pub text_faint: Color32,
+    /// The violet primary.
     pub accent: Color32,
     pub accent_contrast: Color32,
     pub accent_wash: Color32,
+    pub accent_light: Color32,
+    pub accent_dark: Color32,
+    /// The teal secondary.
+    pub secondary: Color32,
+    pub secondary_light: Color32,
     pub canvas: Color32,
     pub danger: Color32,
     pub success: Color32,
 }
 
-/// `:root[data-theme="dark"]` in `src/styles/tokens.css`, which is also the
-/// default theme there and here: a document workspace is used with the lights
-/// off, and the page reads brighter against it.
-pub const DARK: Palette = Palette {
-    dark: true,
-    bg: Color32::from_rgb(0x0D, 0x0E, 0x10),
-    surface: Color32::from_rgb(0x14, 0x16, 0x1A),
-    surface_2: Color32::from_rgb(0x1A, 0x1D, 0x22),
-    line: Color32::from_rgb(0x26, 0x2A, 0x31),
-    line_strong: Color32::from_rgb(0x34, 0x3A, 0x44),
-    text: Color32::from_rgb(0xE7, 0xE8, 0xEA),
-    text_muted: Color32::from_rgb(0x9A, 0xA1, 0xAC),
-    text_faint: Color32::from_rgb(0x6F, 0x76, 0x81),
-    accent: Color32::from_rgb(0xC8, 0xA1, 0x5A),
-    accent_contrast: Color32::from_rgb(0x0D, 0x0E, 0x10),
-    // `rgba(200, 161, 90, 0.08)`, premultiplied because that is the form
-    // `Color32` stores: 200*0.08 = 16, 161*0.08 = 13, 90*0.08 = 7, alpha 20.
-    accent_wash: Color32::from_rgba_premultiplied(0x10, 0x0D, 0x07, 0x14),
-    canvas: Color32::from_rgb(0x08, 0x09, 0x0A),
-    danger: Color32::from_rgb(0xC4, 0x57, 0x3F),
-    success: Color32::from_rgb(0x5F, 0x9E, 0x6B),
-};
-
-/// `:root[data-theme="light"]` in the same file.
+/// Light theme: the design's default.
 pub const LIGHT: Palette = Palette {
     dark: false,
-    bg: Color32::from_rgb(0xF4, 0xF3, 0xF0),
+    bg: Color32::from_rgb(0xFA, 0xFA, 0xFF),
     surface: Color32::from_rgb(0xFF, 0xFF, 0xFF),
-    surface_2: Color32::from_rgb(0xFA, 0xF9, 0xF7),
-    line: Color32::from_rgb(0xE2, 0xE0, 0xDA),
-    line_strong: Color32::from_rgb(0xCF, 0xCC, 0xC4),
-    text: Color32::from_rgb(0x1B, 0x1C, 0x1E),
-    text_muted: Color32::from_rgb(0x63, 0x66, 0x6C),
-    text_faint: Color32::from_rgb(0x8C, 0x90, 0x96),
-    accent: Color32::from_rgb(0x8A, 0x6A, 0x2A),
+    surface_2: Color32::from_rgb(0xF0, 0xF2, 0xFF),
+    line: Color32::from_rgb(0xDF, 0xE6, 0xE9),
+    line_strong: Color32::from_rgb(0xB2, 0xBE, 0xC3),
+    text: Color32::from_rgb(0x2D, 0x34, 0x36),
+    text_muted: Color32::from_rgb(0x63, 0x6E, 0x72),
+    text_faint: Color32::from_rgb(0xB2, 0xBE, 0xC3),
+    accent: Color32::from_rgb(0x6C, 0x5C, 0xE7),
     accent_contrast: Color32::from_rgb(0xFF, 0xFF, 0xFF),
-    // `rgba(138, 106, 42, 0.08)` premultiplied: 138*0.08 = 11, 106*0.08 = 8,
-    // 42*0.08 = 3, alpha 20.
-    accent_wash: Color32::from_rgba_premultiplied(0x0B, 0x08, 0x03, 0x14),
-    canvas: Color32::from_rgb(0xE8, 0xE7, 0xE3),
-    danger: Color32::from_rgb(0xA6, 0x3A, 0x25),
-    success: Color32::from_rgb(0x3F, 0x7A, 0x4C),
+    // rgba(108, 92, 231, 0.10) premultiplied.
+    accent_wash: Color32::from_rgba_premultiplied(0x0B, 0x09, 0x17, 0x1A),
+    accent_light: Color32::from_rgb(0xA2, 0x9B, 0xFE),
+    accent_dark: Color32::from_rgb(0x5A, 0x4B, 0xD1),
+    secondary: Color32::from_rgb(0x00, 0xB8, 0x94),
+    secondary_light: Color32::from_rgb(0x55, 0xEF, 0xC4),
+    canvas: Color32::from_rgb(0xE8, 0xEA, 0xF6),
+    danger: Color32::from_rgb(0xE1, 0x70, 0x55),
+    success: Color32::from_rgb(0x00, 0xB8, 0x94),
+};
+
+/// Dark theme: the design's `[data-theme="dark"]`.
+pub const DARK: Palette = Palette {
+    dark: true,
+    bg: Color32::from_rgb(0x1A, 0x1B, 0x2E),
+    surface: Color32::from_rgb(0x25, 0x26, 0x42),
+    surface_2: Color32::from_rgb(0x23, 0x24, 0x40),
+    line: Color32::from_rgb(0x3A, 0x3B, 0x5C),
+    line_strong: Color32::from_rgb(0x4E, 0x4F, 0x78),
+    text: Color32::from_rgb(0xE8, 0xEA, 0xF6),
+    text_muted: Color32::from_rgb(0xA0, 0xA3, 0xC0),
+    text_faint: Color32::from_rgb(0x6C, 0x6E, 0x8A),
+    accent: Color32::from_rgb(0x8E, 0x7C, 0xF3),
+    accent_contrast: Color32::from_rgb(0xFF, 0xFF, 0xFF),
+    // rgba(142, 124, 243, 0.16) premultiplied.
+    accent_wash: Color32::from_rgba_premultiplied(0x17, 0x14, 0x27, 0x29),
+    accent_light: Color32::from_rgb(0xA2, 0x9B, 0xFE),
+    accent_dark: Color32::from_rgb(0x6C, 0x5C, 0xE7),
+    secondary: Color32::from_rgb(0x00, 0xB8, 0x94),
+    secondary_light: Color32::from_rgb(0x55, 0xEF, 0xC4),
+    canvas: Color32::from_rgb(0x2D, 0x2E, 0x4A),
+    danger: Color32::from_rgb(0xFF, 0x76, 0x75),
+    success: Color32::from_rgb(0x55, 0xEF, 0xC4),
 };
 
 pub fn palette(dark: bool) -> &'static Palette {
@@ -160,17 +148,129 @@ pub fn palette(dark: bool) -> &'static Palette {
 
 /// Whether a theme choice draws dark.
 ///
-/// `System` resolves to dark, and that is a stated limit rather than a decision:
-/// the OS query is `dark-light`, which `native/docs/ARCHITECTURE.md` §2.4 lists
-/// for the app and which this build does not depend on. Dark is the product's own
-/// default (`src/styles/tokens.css`: "Dark is the default"), so a `System` choice
-/// that has not yet detected anything draws the theme the product would have
-/// chosen anyway. The settings dialog says so rather than implying it tracks.
+/// The design opens in its light theme, so `System` resolves to light until an
+/// OS query exists. The settings view says so rather than implying it tracks.
 pub fn is_dark(choice: ThemeChoice) -> bool {
     match choice {
-        ThemeChoice::System | ThemeChoice::Dark => true,
-        ThemeChoice::Light => false,
+        ThemeChoice::System | ThemeChoice::Light => false,
+        ThemeChoice::Dark => true,
     }
+}
+
+// ---------------------------------------------------------------------------
+// Gradients
+// ---------------------------------------------------------------------------
+
+/// The three stops of the primary gradient: `#6C5CE7 → #8E7CF3 → #A29BFE`.
+pub fn gradient_stops(dark: bool) -> (Color32, Color32, Color32) {
+    let p = palette(dark);
+    let mid = if dark {
+        Color32::from_rgb(0x7C, 0x6C, 0xEA)
+    } else {
+        Color32::from_rgb(0x8E, 0x7C, 0xF3)
+    };
+    (p.accent, mid, p.accent_light)
+}
+
+fn mix(a: Color32, b: Color32, t: f32) -> Color32 {
+    let t = t.clamp(0.0, 1.0);
+    Color32::from_rgb(
+        (a.r() as f32 + (b.r() as f32 - a.r() as f32) * t) as u8,
+        (a.g() as f32 + (b.g() as f32 - a.g() as f32) * t) as u8,
+        (a.b() as f32 + (b.b() as f32 - a.b() as f32) * t) as u8,
+    )
+}
+
+/// Paints a horizontal gradient inside a rounded rectangle.
+///
+/// A mesh fan around the rounded perimeter, so the corners stay round; a plain
+/// quad mesh over the bounding box would square them off.
+pub fn gradient_rounded(
+    painter: &egui::Painter,
+    rect: egui::Rect,
+    radius: f32,
+    from: Color32,
+    to: Color32,
+) {
+    if rect.width() <= 0.0 || rect.height() <= 0.0 {
+        return;
+    }
+    let r = radius
+        .min(rect.width() * 0.5)
+        .min(rect.height() * 0.5)
+        .max(0.0);
+    let corners = [
+        (egui::pos2(rect.left() + r, rect.top() + r), 180.0_f32),
+        (egui::pos2(rect.right() - r, rect.top() + r), 270.0),
+        (egui::pos2(rect.right() - r, rect.bottom() - r), 0.0),
+        (egui::pos2(rect.left() + r, rect.bottom() - r), 90.0),
+    ];
+    let steps = 6;
+    let mut pts: Vec<egui::Pos2> = Vec::new();
+    for (center, start) in corners {
+        for i in 0..=steps {
+            let a = (start + 90.0 * (i as f32 / steps as f32)).to_radians();
+            pts.push(egui::pos2(
+                center.x + r * a.cos(),
+                center.y + r * a.sin(),
+            ));
+        }
+    }
+    let width = rect.width().max(1.0);
+    let mut mesh = egui::Mesh::default();
+    mesh.colored_vertex(rect.center(), mix(from, to, 0.5));
+    for p in &pts {
+        let t = (p.x - rect.left()) / width;
+        mesh.colored_vertex(*p, mix(from, to, t));
+    }
+    let n = pts.len() as u32;
+    for i in 0..n {
+        mesh.add_triangle(0, 1 + i, 1 + ((i + 1) % n));
+    }
+    painter.add(egui::Shape::mesh(mesh));
+}
+
+/// The three-stop primary gradient as a rounded panel.
+pub fn gradient_panel(painter: &egui::Painter, rect: egui::Rect, radius: f32, dark: bool) {
+    let (a, mid, b) = gradient_stops(dark);
+    if rect.width() <= 0.0 || rect.height() <= 0.0 {
+        return;
+    }
+    let r = radius
+        .min(rect.width() * 0.5)
+        .min(rect.height() * 0.5)
+        .max(0.0);
+    let corners = [
+        (egui::pos2(rect.left() + r, rect.top() + r), 180.0_f32),
+        (egui::pos2(rect.right() - r, rect.top() + r), 270.0),
+        (egui::pos2(rect.right() - r, rect.bottom() - r), 0.0),
+        (egui::pos2(rect.left() + r, rect.bottom() - r), 90.0),
+    ];
+    let steps = 6;
+    let mut pts: Vec<egui::Pos2> = Vec::new();
+    for (center, start) in corners {
+        for i in 0..=steps {
+            let ang = (start + 90.0 * (i as f32 / steps as f32)).to_radians();
+            pts.push(egui::pos2(center.x + r * ang.cos(), center.y + r * ang.sin()));
+        }
+    }
+    let width = rect.width().max(1.0);
+    let mut mesh = egui::Mesh::default();
+    mesh.colored_vertex(rect.center(), mid);
+    for p in &pts {
+        let t = ((p.x - rect.left()) / width).clamp(0.0, 1.0);
+        let colour = if t < 0.5 {
+            mix(a, mid, t * 2.0)
+        } else {
+            mix(mid, b, (t - 0.5) * 2.0)
+        };
+        mesh.colored_vertex(*p, colour);
+    }
+    let n = pts.len() as u32;
+    for i in 0..n {
+        mesh.add_triangle(0, 1 + i, 1 + ((i + 1) % n));
+    }
+    painter.add(egui::Shape::mesh(mesh));
 }
 
 // ---------------------------------------------------------------------------
@@ -178,10 +278,6 @@ pub fn is_dark(choice: ThemeChoice) -> bool {
 // ---------------------------------------------------------------------------
 
 /// Installs the fonts, the visuals and the spacing for `choice`.
-///
-/// Called from `app.rs` only when the effective theme or the reduced-motion flag
-/// changes, not every frame: `set_visuals` and `set_fonts` rebuild caches, and a
-/// per-frame call would throw away the galley cache on every repaint.
 pub fn apply(ctx: &egui::Context, choice: ThemeChoice, reduced_motion: bool) {
     install_fonts(ctx);
 
@@ -194,43 +290,42 @@ pub fn apply(ctx: &egui::Context, choice: ThemeChoice, reduced_motion: bool) {
 
     visuals.panel_fill = theme.bg;
     visuals.window_fill = theme.surface;
-    visuals.extreme_bg_color = theme.canvas;
+    visuals.extreme_bg_color = theme.surface_2;
     visuals.faint_bg_color = theme.surface_2;
     visuals.override_text_color = Some(theme.text);
     visuals.window_stroke = Stroke::new(HAIRLINE, theme.line);
-    // 8 px panels and modals, 4 px controls (`src/styles/tokens.css`). Same
-    // `[VERIFY]` as the corner assignment below: the field was `window_rounding`
-    // before 0.31.
     visuals.window_corner_radius = egui::CornerRadius::same(RADIUS_PANEL);
+    visuals.menu_corner_radius = egui::CornerRadius::same(RADIUS_MD);
     visuals.hyperlink_color = theme.accent;
     visuals.error_fg_color = theme.danger;
     visuals.selection.bg_fill = theme.accent_wash;
     visuals.selection.stroke = Stroke::new(FOCUS_RING_WIDTH, theme.accent);
+    visuals.window_shadow = egui::Shadow::NONE;
+    visuals.popup_shadow = egui::Shadow::NONE;
 
     visuals.widgets.noninteractive.bg_fill = theme.surface;
     visuals.widgets.noninteractive.weak_bg_fill = theme.surface;
     visuals.widgets.noninteractive.bg_stroke = Stroke::new(HAIRLINE, theme.line);
     visuals.widgets.noninteractive.fg_stroke = Stroke::new(HAIRLINE, theme.text);
 
-    visuals.widgets.inactive.bg_fill = theme.surface_2;
+    visuals.widgets.inactive.bg_fill = theme.surface;
     visuals.widgets.inactive.weak_bg_fill = theme.surface_2;
     visuals.widgets.inactive.fg_stroke = Stroke::new(HAIRLINE, theme.text);
     visuals.widgets.inactive.bg_stroke = Stroke::new(HAIRLINE, theme.line);
 
-    visuals.widgets.hovered.weak_bg_fill = theme.line;
-    visuals.widgets.hovered.bg_stroke = Stroke::new(HAIRLINE, theme.line_strong);
+    visuals.widgets.hovered.weak_bg_fill = theme.surface_2;
+    visuals.widgets.hovered.bg_fill = theme.surface_2;
+    visuals.widgets.hovered.bg_stroke = Stroke::new(HAIRLINE, theme.accent_light);
     visuals.widgets.hovered.fg_stroke = Stroke::new(HAIRLINE, theme.text);
 
-    visuals.widgets.active.weak_bg_fill = theme.line_strong;
+    visuals.widgets.active.weak_bg_fill = theme.accent_wash;
+    visuals.widgets.active.bg_fill = theme.accent_wash;
     visuals.widgets.active.bg_stroke = Stroke::new(HAIRLINE, theme.accent);
     visuals.widgets.active.fg_stroke = Stroke::new(HAIRLINE, theme.text);
 
     visuals.widgets.open.weak_bg_fill = theme.surface_2;
     visuals.widgets.open.bg_stroke = Stroke::new(HAIRLINE, theme.line_strong);
 
-    // One radius set, applied to every widget egui draws, so a control that egui
-    // paints and a control this crate paints agree. See the `[VERIFY]` note on
-    // the radius constants.
     let corner = egui::CornerRadius::same(RADIUS_CONTROL);
     visuals.widgets.noninteractive.corner_radius = corner;
     visuals.widgets.inactive.corner_radius = corner;
@@ -241,11 +336,9 @@ pub fn apply(ctx: &egui::Context, choice: ThemeChoice, reduced_motion: bool) {
     ctx.set_visuals(visuals);
 
     ctx.style_mut(|style| {
-        style.spacing.item_spacing = Vec2::new(SPACE_2, SPACE_1);
-        style.spacing.button_padding = Vec2::new(SPACE_2, SPACE_1);
+        style.spacing.item_spacing = Vec2::new(SPACE_2, SPACE_2);
+        style.spacing.button_padding = Vec2::new(SPACE_3, SPACE_2);
         style.spacing.interact_size = Vec2::new(SPACE_7, SPACE_6 * 0.75);
-        // Zero, not "a very short animation": a reduced-motion setting that still
-        // animates for 40 ms is a setting that does not work.
         style.animation_time = if reduced_motion {
             0.0
         } else {
@@ -254,48 +347,42 @@ pub fn apply(ctx: &egui::Context, choice: ThemeChoice, reduced_motion: bool) {
     });
 }
 
-/// Rebuilds the font set without the emoji families egui ships.
+/// Installs the design's UI face when the OS has it, with the bundled fonts as
+/// fallback.
 ///
-/// Built from `FontDefinitions::default()` rather than from scratch, because
-/// "from scratch" means naming a font file this repository does not contain —
-/// `native/docs/ADR.md` ADR-13 wants two bundled faces and neither exists as an
-/// asset yet. Removing what is there gives the property that matters today: with
-/// no emoji font registered, `Label::new("⚠")` cannot render a coloured glyph.
-///
-/// The families are filtered against the surviving font keys because egui resolves
-/// each family by name; a family still naming a font that was removed is a warning
-/// on every frame and, for a family that held nothing else, an empty list. The
-/// final `retain` drops those families outright — egui's named emoji family is
-/// exactly that case.
+/// The design is set in Segoe UI on Windows; on other systems the bundled face
+/// stays. The emoji face is registered last so the sidebar and card icons draw
+/// as glyphs instead of missing-glyph boxes.
 fn install_fonts(ctx: &egui::Context) {
     let mut fonts = egui::FontDefinitions::default();
 
-    let emoji: Vec<String> = fonts
-        .font_data
-        .keys()
-        .filter(|name| is_emoji_font(name.as_str()))
-        .cloned()
-        .collect();
-    for name in &emoji {
-        fonts.font_data.remove(name);
+    let candidates: [(&str, &str); 3] = [
+        ("LibellusUI", "C:/Windows/Fonts/segoeui.ttf"),
+        ("LibellusSymbol", "C:/Windows/Fonts/seguisym.ttf"),
+        ("LibellusEmoji", "C:/Windows/Fonts/seguiemj.ttf"),
+    ];
+    let mut loaded: Vec<&str> = Vec::new();
+    for (name, path) in candidates {
+        if let Ok(bytes) = std::fs::read(path) {
+            fonts
+                .font_data
+                .insert(name.to_string(), egui::FontData::from_owned(bytes).into());
+            loaded.push(name);
+        }
     }
-
-    let present: Vec<String> = fonts.font_data.keys().cloned().collect();
-    for family in fonts.families.values_mut() {
-        family.retain(|name| present.iter().any(|key| key == name));
+    if !loaded.is_empty() {
+        let proportional = fonts
+            .families
+            .entry(egui::FontFamily::Proportional)
+            .or_default();
+        // The UI face first, then the symbol and emoji faces, then whatever the
+        // bundled set already had as fallback.
+        let mut next: Vec<String> = loaded.iter().map(|name| name.to_string()).collect();
+        next.extend(proportional.iter().cloned());
+        *proportional = next;
     }
-    fonts.families.retain(|_, family| !family.is_empty());
 
     ctx.set_fonts(fonts);
-}
-
-/// Whether a font key names an emoji face.
-///
-/// Matched on the key rather than on a list of the four names egui currently
-/// ships, so a version that adds a fifth emoji face is covered without an edit
-/// here. Every default key is either a text face or contains "emoji".
-fn is_emoji_font(name: &str) -> bool {
-    name.to_ascii_lowercase().contains("emoji")
 }
 
 #[cfg(test)]
@@ -304,8 +391,6 @@ mod tests {
 
     #[test]
     fn the_page_surface_is_white_in_both_themes() {
-        // PRD v1.0 B-8 and `src/styles/viewer.css`: the one colour that must not
-        // follow the theme.
         assert_eq!(PAGE, Color32::WHITE);
         assert!(DARK.dark);
         assert!(!LIGHT.dark);
@@ -314,7 +399,7 @@ mod tests {
 
     #[test]
     fn a_system_choice_draws_the_product_default() {
-        assert!(is_dark(ThemeChoice::System));
+        assert!(!is_dark(ThemeChoice::System));
         assert!(is_dark(ThemeChoice::Dark));
         assert!(!is_dark(ThemeChoice::Light));
     }
@@ -330,11 +415,10 @@ mod tests {
     }
 
     #[test]
-    fn the_emoji_faces_are_the_ones_whose_names_say_so() {
-        assert!(is_emoji_font("NotoEmoji-Regular"));
-        assert!(is_emoji_font("emoji-icon-font"));
-        assert!(is_emoji_font("SomeFutureEmoji"));
-        assert!(!is_emoji_font("Ubuntu-Light"));
-        assert!(!is_emoji_font("Hack"));
+    fn the_primary_is_the_design_violet() {
+        assert_eq!(LIGHT.accent, Color32::from_rgb(0x6C, 0x5C, 0xE7));
+        assert_eq!(LIGHT.secondary, Color32::from_rgb(0x00, 0xB8, 0x94));
+        assert_eq!(LIGHT.bg, Color32::from_rgb(0xFA, 0xFA, 0xFF));
+        assert_eq!(DARK.bg, Color32::from_rgb(0x1A, 0x1B, 0x2E));
     }
 }

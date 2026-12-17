@@ -828,9 +828,108 @@ pub enum Modal {
     Capture,
 }
 
+/// The design's sidebar destinations. The studio shell draws one of these in
+/// the content area; `Editor` is the workspace with the open documents.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum View {
+    Home,
+    Files,
+    Tools,
+    Editor,
+    Convert,
+    Ocr,
+    Sign,
+    Forms,
+    Protect,
+    Ai,
+    Cloud,
+    Settings,
+}
+
+impl View {
+    pub fn label(self) -> &'static str {
+        match self {
+            View::Home => "Beranda",
+            View::Files => "File Saya",
+            View::Tools => "Semua Alat",
+            View::Editor => "Editor PDF",
+            View::Convert => "Konversi",
+            View::Ocr => "OCR",
+            View::Sign => "Tanda Tangan",
+            View::Forms => "Formulir",
+            View::Protect => "Keamanan",
+            View::Ai => "Asisten AI",
+            View::Cloud => "Cloud & Kolaborasi",
+            View::Settings => "Pengaturan",
+        }
+    }
+}
+
+/// Which panel the Settings view shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SettingsPanel {
+    General,
+    Account,
+    Appearance,
+    Security,
+    Shortcuts,
+    About,
+}
+
+impl SettingsPanel {
+    pub const ALL: [SettingsPanel; 6] = [
+        SettingsPanel::General,
+        SettingsPanel::Account,
+        SettingsPanel::Appearance,
+        SettingsPanel::Security,
+        SettingsPanel::Shortcuts,
+        SettingsPanel::About,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            SettingsPanel::General => "Umum",
+            SettingsPanel::Account => "Akun",
+            SettingsPanel::Appearance => "Tampilan",
+            SettingsPanel::Security => "Keamanan",
+            SettingsPanel::Shortcuts => "Pintasan",
+            SettingsPanel::About => "Tentang",
+        }
+    }
+}
+
+/// The studio shell's own state: which view is showing, whether the sidebar is
+/// collapsed, and the few fields a view keeps between visits.
+#[derive(Debug, Clone)]
+pub struct StudioState {
+    pub view: View,
+    pub sidebar_collapsed: bool,
+    pub settings_panel: SettingsPanel,
+    /// The AI view's question box and last answer.
+    pub ai_question: String,
+    pub ai_answer: Option<String>,
+    /// A transient message shown bottom-right; cleared by the next action.
+    pub toast: Option<String>,
+}
+
+impl StudioState {
+    pub fn new() -> Self {
+        Self {
+            view: View::Home,
+            sidebar_collapsed: false,
+            settings_panel: SettingsPanel::General,
+            ai_question: String::new(),
+            ai_answer: None,
+            toast: None,
+        }
+    }
+}
+
 #[derive(Debug)]
 pub struct UiState {
     pub mode: Mode,
+    /// The studio shell: sidebar view and its own fields.
+    pub studio: StudioState,
     pub modal: Option<Modal>,
     pub palette: PaletteState,
     /// The find bar is not a modal: the page stays visible and scrollable while
@@ -920,6 +1019,7 @@ impl UiState {
     pub fn new(prefs: &Settings) -> Self {
         Self {
             mode: Mode::Pages,
+            studio: StudioState::new(),
             modal: None,
             palette: PaletteState::default(),
             find: FindState::default(),
