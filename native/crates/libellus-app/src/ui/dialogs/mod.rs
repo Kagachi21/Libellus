@@ -30,9 +30,11 @@ pub mod crop;
 pub mod document_tools;
 pub mod import;
 pub mod insert_pages;
+pub mod new_doc;
 pub mod open;
 pub mod overlay;
 pub mod preflight;
+pub mod protect;
 pub mod print;
 pub mod save;
 pub mod scan;
@@ -65,6 +67,14 @@ pub fn show(ctx: &egui::Context, state: &mut AppState) {
         Modal::InsertPages => (
             "Insert pages",
             "Append pages from another PDF to the plan. Nothing is written until you Save.",
+        ),
+        Modal::Protect => (
+            "Protect document",
+            "Encrypt a copy with a password and permissions. The original file is not changed.",
+        ),
+        Modal::NewDoc => (
+            "New document",
+            "Create a blank PDF from a standard page size and a page count.",
         ),
         Modal::Annotate => (
             "Add markup",
@@ -142,6 +152,8 @@ pub fn show(ctx: &egui::Context, state: &mut AppState) {
                 Modal::Save => save::show(ui, state),
                 Modal::Crop => crop::show(ui, state),
                 Modal::InsertPages => insert_pages::show(ui, state),
+                Modal::Protect => protect::show(ui, state),
+                Modal::NewDoc => new_doc::show(ui, state),
                 Modal::Annotate => annotate::show(ui, state),
                 Modal::Overlay => overlay::show(ui, state),
                 Modal::Tools => tools::show(ui, state),

@@ -505,7 +505,8 @@ mod tests {
         // alone would reject the reply even without the generation check.
         let second = cache.request(id, key(1, 144), 144).expect("second request");
         assert_eq!(cache.state(id), SlotState::Draft);
-        assert_ne!(generation(second), pre_invalidate);
+        let second_generation = generation(second);
+        assert_ne!(second_generation, pre_invalidate);
 
         let uploads = Cell::new(0);
         let accepted = cache.on_rendered(id, pre_invalidate, 144, || {
@@ -516,7 +517,7 @@ mod tests {
         assert_eq!(uploads.get(), 0, "a stale reply must not be uploaded");
         assert!(cache.texture(id).is_none());
 
-        assert!(cache.on_rendered(id, generation(second), 144, || "current"));
+        assert!(cache.on_rendered(id, second_generation, 144, || "current"));
         assert_eq!(cache.state(id), SlotState::Settled);
     }
 

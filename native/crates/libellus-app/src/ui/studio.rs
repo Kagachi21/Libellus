@@ -33,6 +33,8 @@ enum Act {
     Tools(ToolKind),
     Overlay(OverlayKind),
     DocTools(DocumentToolsSection),
+    Protect,
+    NewDoc,
     Open(std::path::PathBuf),
     ToggleTheme,
     AskAi,
@@ -472,6 +474,10 @@ fn topbar(ctx: &egui::Context, state: &mut AppState, dark: bool) {
                     // New file menu.
                     ui.menu_button("📄+", |ui| {
                         ui.set_min_width(220.0);
+                        if ui.button("📄  Dokumen kosong baru").clicked() {
+                            act = Some(Act::NewDoc);
+                            ui.close_menu();
+                        }
                         if ui.button("🖼️  Gambar → PDF").clicked() {
                             act = Some(Act::Run(CommandId::ImportImage));
                             ui.close_menu();
@@ -566,6 +572,14 @@ fn apply(state: &mut AppState, act: Act) {
                 state.ui.studio.toast = Some("Buka dokumen terlebih dahulu.".to_string());
             } else {
                 state.open_overlay_kind(kind);
+            }
+        }
+        Act::NewDoc => state.open_new_doc(None),
+        Act::Protect => {
+            if state.tabs.is_empty() {
+                state.ui.studio.toast = Some("Buka dokumen terlebih dahulu.".to_string());
+            } else {
+                state.open_protect(None);
             }
         }
         Act::DocTools(section) => {
@@ -1057,7 +1071,7 @@ fn tool_categories() -> Vec<ToolCategory> {
             title: "Pembuatan & Konversi",
             subtitle: "Buat & ubah format",
             tools: vec![
-                ToolCard { icon: "📄", title: "Buat PDF Baru", desc: "Dari gambar, scan, tangkapan layar", act: || Act::Run(CommandId::ImportImage) },
+                ToolCard { icon: "📄", title: "Buat PDF Baru", desc: "Dokumen kosong atau dari gambar, scan, tangkapan layar", act: || Act::NewDoc },
                 ToolCard { icon: "📝", title: "PDF → Word", desc: "DOCX yang bisa diedit", act: || Act::Export(ExportFormat::Docx) },
                 ToolCard { icon: "📊", title: "PDF → Excel", desc: "Tabel terstruktur", act: || Act::Export(ExportFormat::Xlsx) },
                 ToolCard { icon: "📽️", title: "PDF → PowerPoint", desc: "Slide yang rapi", act: || Act::Export(ExportFormat::Pptx) },
@@ -1549,8 +1563,8 @@ fn protect_view(ui: &mut egui::Ui, state: &mut AppState, dark: bool) {
         ("🧹", Color32::from_rgb(0xE8, 0xF5, 0xE9), "Sanitasi Metadata", "Bersihkan jejak tersembunyi"),
     ];
     let actions = [
-        Act::DocTools(DocumentToolsSection::Sign),
-        Act::DocTools(DocumentToolsSection::Redact),
+        Act::Protect,
+        Act::Protect,
         Act::DocTools(DocumentToolsSection::Redact),
         Act::Tools(ToolKind::Sanitise),
     ];

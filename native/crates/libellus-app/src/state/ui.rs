@@ -336,6 +336,57 @@ impl InsertPagesForm {
     }
 }
 
+/// Fields for the Protect dialog: AES-256 encryption and permissions applied
+/// when the protected copy is written. Values stay as typed until submission.
+#[derive(Debug, Clone)]
+pub struct ProtectForm {
+    pub password: String,
+    pub owner_password: String,
+    pub allow_print: bool,
+    pub allow_copy: bool,
+    pub allow_edit: bool,
+    pub allow_annotate: bool,
+    pub output: String,
+    pub notice: Option<String>,
+}
+
+impl ProtectForm {
+    pub fn new() -> Self {
+        Self {
+            password: String::new(),
+            owner_password: String::new(),
+            allow_print: true,
+            allow_copy: true,
+            allow_edit: true,
+            allow_annotate: true,
+            output: String::new(),
+            notice: None,
+        }
+    }
+}
+
+/// Fields for the New document dialog: page size, page count and where the
+/// blank PDF is written. The file is created through the single write path and
+/// then opened like any other document.
+#[derive(Debug, Clone)]
+pub struct NewDocForm {
+    pub size: usize,
+    pub pages: String,
+    pub output: String,
+    pub notice: Option<String>,
+}
+
+impl NewDocForm {
+    pub fn new() -> Self {
+        Self {
+            size: 0,
+            pages: "1".to_string(),
+            output: String::new(),
+            notice: None,
+        }
+    }
+}
+
 /// Fields for the Tools dialog.
 ///
 /// Values stay as strings until submission. A half-typed page range or quality
@@ -789,6 +840,10 @@ pub enum Modal {
     Save,
     /// Insert pages from another file at a position in the plan.
     InsertPages,
+    /// Password and permissions for the protected copy.
+    Protect,
+    /// A blank document from a page size and page count.
+    NewDoc,
     /// Crop margins staged for the next save. Cropping changes the `/CropBox`
     /// only; the dialog says so because a crop is not a redaction.
     Crop,
@@ -996,6 +1051,8 @@ pub struct UiState {
     pub tools: ToolsForm,
     /// One insertion queued from the Insert pages dialog, awaiting its file.
     pub insert_pages: InsertPagesForm,
+    pub protect: ProtectForm,
+    pub new_doc: NewDocForm,
     pub import: ImportForm,
     pub capture: CaptureForm,
     pub scan: ScanForm,
@@ -1064,6 +1121,8 @@ impl UiState {
             overlay: OverlayForm::new(),
             tools: ToolsForm::new(),
             insert_pages: InsertPagesForm::new(),
+            protect: ProtectForm::new(),
+            new_doc: NewDocForm::new(),
             import: ImportForm::new(),
             capture: CaptureForm::new(),
             scan: ScanForm::new(),

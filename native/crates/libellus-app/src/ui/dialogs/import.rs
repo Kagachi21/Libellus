@@ -93,7 +93,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_platform_sentence_names_the_saved_png_fallback() {
-        assert!(PLATFORM_LIMITATION.contains("Save the image as PNG"));
+    fn the_platform_sentence_names_the_saved_png_route() {
+        assert!(PLATFORM_LIMITATION.contains("saved-PNG route"));
     }
 }

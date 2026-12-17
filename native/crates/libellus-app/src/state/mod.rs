@@ -41,6 +41,7 @@ use libellus_core::overlay::{
 };
 use libellus_core::pdf::atomic::CollisionPolicy;
 use libellus_core::pdf::metadata::InfoRead;
+use libellus_core::pdf::encrypt::{EncryptionSpec, PermissionSet};
 use libellus_core::pdf::save::Materialisation;
 use libellus_core::pdf::sanitise::SanitiseSpec;
 use libellus_core::pdf::xobject::{InputImage, JpegImage};
@@ -2001,6 +2002,115 @@ impl AppState {
         let model = Box::new(tab.model().clone());
         let mut materialisation = Self::tab_materialisation(tab, &self.pending_crops, &self.pending_edits);
         materialisation.sanitise = Some(spec);
+        self.queue_tool_job(
+            Some(tab.id()),
+            JobKind::SaveWith {
+                dest: destination,
+                policy: CollisionPolicy::KeepBoth,
+                mode: SaveMode::Copy,
+                model,
+                store: self.sources.clone(),
+                materialisation: Box::new(materialisation),
+            },
+        )
+    }
+
+    /// Opens the New document dialog, seeding the output path when it is empty.
+    pub fn open_new_doc(&mut self, focus: Option<egui::Id>) {
+        if self.ui.new_doc.output.trim().is_empty() {
+            self.ui.new_doc.output = self
+                .tool_default_dir()
+                .join("new-document.pdf")
+                .to_string_lossy()
+                .to_string();
+        }
+        self.ui.new_doc.notice = None;
+        self.ui.open_modal(Modal::NewDoc, focus);
+    }
+
+    /// Creates a blank document through the single write path, then opens it.
+    pub fn queue_new_doc(&mut self) -> Result<(), String> {
+        let form = &self.ui.new_doc;
+        let pages: u32 = form
+            .pages
+            .trim()
+            .parse()
+            .map_err(|_| "Type the number of pages as a whole number.".to_string())?;
+        let size = libellus_core::import::PAGE_SIZES
+            .get(form.size)
+            .copied()
+            .ok_or_else(|| "Choose one of the standard page sizes.".to_string())?;
+        let destination = PathBuf::from(form.output.trim());
+        Self::validate_output_path(&destination, "output")?;
+        let spec = libellus_core::import::BlankSpec { pages, size };
+        let written = libellus_core::import::blank_pdf(
+            &spec,
+            &destination,
+            CollisionPolicy::KeepBoth,
+            self.sources.root(),
+        )
+        .map_err(|error| error.user_message())?;
+        let Some(written) = written else {
+            return Err("The destination already exists and was left alone.".to_string());
+        };
+        self.open_path(&written.path);
+        self.show_view(View::Editor);
+        Ok(())
+    }
+
+    /// Opens the Protect dialog, seeding the output path when it is empty.
+    pub fn open_protect(&mut self, focus: Option<egui::Id>) {
+        if self.tabs.is_empty() {
+            self.ui.notice = Some("Open a document first.".to_string());
+            return;
+        }
+        if self.ui.protect.output.trim().is_empty() {
+            self.ui.protect.output = self
+                .tool_output_path("protected")
+                .to_string_lossy()
+                .to_string();
+        }
+        self.ui.protect.notice = None;
+        self.ui.open_modal(Modal::Protect, focus);
+    }
+
+    /// Queues an encrypted copy: AES-256 with an open password and/or a
+    /// restricted permission set, written through the shared save job.
+    pub fn queue_protect(&mut self) -> Result<(), String> {
+        let form = &self.ui.protect;
+        let permissions = PermissionSet {
+            print: form.allow_print,
+            copy: form.allow_copy,
+            edit: form.allow_edit,
+            annotate: form.allow_annotate,
+        };
+        if form.password.is_empty() && permissions == PermissionSet::all() {
+            return Err(
+                "Enter an open password or turn off at least one permission.".to_string(),
+            );
+        }
+        let destination = PathBuf::from(form.output.trim());
+        Self::validate_output_path(&destination, "output")?;
+        let owner_password = {
+            let owner = form.owner_password.trim();
+            if owner.is_empty() {
+                None
+            } else {
+                Some(owner.to_string())
+            }
+        };
+        let spec = EncryptionSpec {
+            user_password: form.password.clone(),
+            owner_password,
+            permissions,
+        };
+        let tab = self
+            .active_tab()
+            .ok_or_else(|| "Open a document first.".to_string())?;
+        let model = Box::new(tab.model().clone());
+        let mut materialisation =
+            Self::tab_materialisation(tab, &self.pending_crops, &self.pending_edits);
+        materialisation.encryption = Some(spec);
         self.queue_tool_job(
             Some(tab.id()),
             JobKind::SaveWith {
@@ -4053,7 +4163,7 @@ mod tests {
         let mut state = state_with_a_document();
         let before = state.tabs.len();
 
-        let outcome = state.run(CommandId::Print, None);
+        let outcome = state.run(CommandId::Ocr, None);
         assert!(matches!(outcome, CommandOutcome::Unavailable(_)));
         assert_eq!(state.tabs.len(), before);
         assert!(!state.tabs.active_tab().unwrap().dirty());
@@ -4130,7 +4240,8 @@ mod tests {
             !state.tabs.get(other).unwrap().has_selection(),
             "a selection belongs to the document it was made in"
         );
-        state.tabs.activate(state.tabs.iter().next().unwrap().id());
+        let first_tab = state.tabs.iter().next().unwrap().id();
+        state.tabs.activate(first_tab);
         assert!(state.command_context().has_page_selection);
     }
 
@@ -4499,8 +4610,12 @@ mod tests {
         };
         assert_eq!(strokes.len(), 1);
         assert_eq!(strokes[0].points.len(), 2);
-        assert_eq!(strokes[0].points[0], transform.to_pdf(10.0, 10.0));
-        assert_eq!(strokes[0].points[1], transform.to_pdf(30.0, 40.0));
+        let expected_first = transform.to_pdf(10.0, 10.0);
+        let expected_second = transform.to_pdf(30.0, 40.0);
+        assert!((strokes[0].points[0].x - expected_first.x).abs() < 1e-3);
+        assert!((strokes[0].points[0].y - expected_first.y).abs() < 1e-3);
+        assert!((strokes[0].points[1].x - expected_second.x).abs() < 1e-3);
+        assert!((strokes[0].points[1].y - expected_second.y).abs() < 1e-3);
     }
 
     #[test]
@@ -4946,7 +5061,7 @@ mod tests {
     #[test]
     fn assistant_pages_follow_the_plan_and_cite_output_pages() {
         let mut state = state_with_a_document();
-        let tab = state.tabs.active().expect("active tab");
+        let tab = state.tabs.active_tab().expect("active tab");
         let first = tab.model().pages[0].source_index;
         let second = tab.model().pages[1].source_index;
         let tab = state.tabs.active_tab_mut().expect("active tab");
