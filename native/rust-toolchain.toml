@@ -1,0 +1,7 @@
+# Pinned so that three machines agree on a channel and a component set.
+# The edition is not a toolchain property; it lives in `[workspace.package]`
+# of `Cargo.toml` and is `2021`.
+[toolchain]
+channel = "stable"
+profile = "minimal"
+components = ["rustfmt", "clippy"]

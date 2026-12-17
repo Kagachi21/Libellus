@@ -1,0 +1,113 @@
+/* Design tokens. This file and `theme.css` are the only places a colour literal
+   may appear. Everything downstream reads a custom property.
+
+   Two rules that are easy to break by accident:
+   - The page surface is #FFFFFF in both themes, with no dimming and no opacity.
+     A PDF is a piece of paper; tinting it is a lie about the document.
+   - Radii are 2px, 4px and 8px. Nothing else. No pills. */
+
+:root {
+  /* Type */
+  --font-ui: -apple-system, "Segoe UI Variable Text", "Segoe UI", Roboto,
+    "Helvetica Neue", Arial, sans-serif;
+  --font-display: Georgia, "Iowan Old Style", "Palatino Linotype", serif;
+  --font-mono: ui-monospace, "Cascadia Mono", "JetBrains Mono", Consolas, monospace;
+
+  --text-11: 11px;
+  --text-12: 12px;
+  --text-13: 13px;
+  --text-14: 14px;
+  --text-16: 16px;
+  --text-20: 20px;
+  --text-28: 28px;
+  --leading: 1.45;
+
+  /* Space. Four is the unit; nothing between these steps exists. */
+  --space-1: 4px;
+  --space-2: 8px;
+  --space-3: 12px;
+  --space-4: 16px;
+  --space-5: 24px;
+  --space-6: 32px;
+  --space-7: 48px;
+
+  /* Radii */
+  --radius-focus: 2px;
+  --radius-control: 4px;
+  --radius-panel: 8px;
+
+  /* Motion. Opacity and transform only; colours change instantly so the
+     interface never lags a click. */
+  --motion: 120ms;
+
+  /* Layout */
+  --home-header-h: 48px;
+  --home-footer-h: 32px;
+  --shell-header-h: 36px;
+  --toolbar-h: 44px;
+  --status-h: 24px;
+  --rail-w: 240px;
+  --rail-w-collapsed: 48px;
+  --inspector-w: 320px;
+  --recent-row-h: 44px;
+  --time-col-w: 88px;
+  --row-actions-w: 56px;
+
+  /* Overlays are the only elevated surface in the product. */
+  --shadow-overlay: 0 8px 24px rgba(0, 0, 0, 0.28);
+  /* A page is the one non-overlay surface allowed to lift, because a sheet of
+     paper on a desk casts a shadow and the canvas is the desk. */
+  --shadow-page: 0 1px 3px rgba(0, 0, 0, 0.16);
+  --scrim: rgba(0, 0, 0, 0.4);
+}
+
+/* Dark is the default: a document workspace is used with the lights off, and
+   the page reads brighter against it. */
+:root,
+:root[data-theme="dark"] {
+  color-scheme: dark;
+
+  --bg: #0d0e10;
+  --surface: #14161a;
+  --surface-2: #1a1d22;
+  --line: #262a31;
+  --line-strong: #343a44;
+
+  --text: #e7e8ea;
+  --text-muted: #9aa1ac;
+  --text-faint: #6f7681;
+
+  --accent: #c8a15a;
+  --accent-contrast: #0d0e10;
+  --accent-wash: rgba(200, 161, 90, 0.08);
+
+  --canvas: #08090a;
+  --page: #ffffff;
+
+  --danger: #c4573f;
+  --success: #5f9e6b;
+}
+
+:root[data-theme="light"] {
+  color-scheme: light;
+
+  --bg: #f4f3f0;
+  --surface: #ffffff;
+  --surface-2: #faf9f7;
+  --line: #e2e0da;
+  --line-strong: #cfccc4;
+
+  --text: #1b1c1e;
+  --text-muted: #63666c;
+  --text-faint: #8c9096;
+
+  --accent: #8a6a2a;
+  --accent-contrast: #ffffff;
+  --accent-wash: rgba(138, 106, 42, 0.08);
+
+  --canvas: #e8e7e3;
+  --page: #ffffff;
+
+  --danger: #a63a25;
+  --success: #3f7a4c;
+}

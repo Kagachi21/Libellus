@@ -1,0 +1,31 @@
+[package]
+name = "libellus-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Portable document engine for Libellus: page plan, source store, invariants. No user interface, no renderer."
+
+[dependencies]
+lopdf = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+png = { workspace = true }
+jpeg-encoder = { workspace = true }
+flate2 = { workspace = true }
+getrandom = { workspace = true }
+# FR-105: detached PKCS#7 signatures over a PKCS#12 signer. A leaf crate with
+# no dependency on this one, no native library and no network; its own
+# dependencies are RustCrypto primitives listed in its manifest. Nothing here
+# calls it unless a `SignatureSpec` is on the `Materialisation`.
+libellus-sign = { path = "../libellus-sign" }
+# FR-106: bidi reordering, Arabic shaping, font metrics and the TrueType
+# subsetter. A leaf crate with no dependency on this one, no native library
+# and no external crate; it is the single implementation of sfnt parsing, so
+# FR-94's embedding and FR-106's shaping cannot drift apart.
+libellus-text = { path = "../libellus-text" }
+# No `thiserror`: `error.rs` hand-writes `Display` and `std::error::Error`, which
+# is V18's documented fallback in `PLAN.md` §8. The dependency was declared and
+# never named, so it is gone rather than left to be believed
+# (`native/docs/DEVIATIONS.md` V18). `native/docs/ARCHITECTURE.md` §2.2 still
+# lists it; the row is the correction.

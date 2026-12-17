@@ -1,0 +1,189 @@
+/* The tools shell. One shadow, tokens only, radii 4px and 8px, no gradients. */
+
+.modal-backdrop {
+  position: fixed;
+  inset: 0;
+  display: grid;
+  place-items: center;
+  background: var(--scrim);
+  z-index: 50;
+}
+
+.modal {
+  display: grid;
+  grid-template-rows: auto minmax(0, 1fr);
+  max-height: calc(100vh - var(--space-7));
+  background: var(--surface);
+  border: 1px solid var(--line-strong);
+  border-radius: var(--radius-panel);
+  box-shadow: var(--shadow-overlay);
+  overflow: hidden;
+}
+
+.tool-modal__header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: var(--space-2) var(--space-3);
+  border-bottom: 1px solid var(--line);
+}
+
+.tool-modal__body {
+  min-height: 0;
+  overflow: auto;
+}
+
+.tool {
+  display: grid;
+  grid-template-rows: auto auto minmax(0, 1fr) auto auto;
+  min-height: 0;
+}
+
+.tool__title {
+  padding: var(--space-4) var(--space-4) 0;
+  font-family: var(--font-display);
+  font-size: var(--text-20);
+  font-weight: 400;
+}
+
+.tool__factual {
+  padding: var(--space-1) var(--space-4) var(--space-4);
+  font-size: var(--text-12);
+  color: var(--text-muted);
+}
+
+.tool__config {
+  display: grid;
+  gap: var(--space-3);
+  padding: 0 var(--space-4) var(--space-4);
+  border-bottom: 1px solid var(--line);
+}
+
+.tool__two-column {
+  grid-template-columns: 1fr 1fr;
+}
+
+.tool__span-two {
+  grid-column: 1 / -1;
+}
+
+.tool__inline {
+  display: flex;
+  gap: var(--space-2);
+}
+
+.tool__inline .input {
+  flex: 1;
+}
+
+.tool__preview {
+  display: grid;
+  gap: var(--space-2);
+  align-content: start;
+  padding: var(--space-4);
+  font-size: var(--text-12);
+  color: var(--text-muted);
+  min-height: 0;
+  overflow: auto;
+}
+
+.tool__file-list {
+  display: grid;
+  gap: var(--space-1);
+}
+
+.tool__file-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto auto auto auto;
+  align-items: center;
+  gap: var(--space-1);
+  height: 32px;
+  padding: 0 var(--space-2);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-control);
+}
+
+.tool__file-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: var(--text-12);
+}
+
+.tool__file-pages,
+.tool__stat-value {
+  font-family: var(--font-mono);
+  font-size: var(--text-11);
+  font-variant-numeric: tabular-nums;
+  color: var(--text-muted);
+  white-space: nowrap;
+}
+
+.tool__stat {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  min-height: 28px;
+  border-bottom: 1px solid var(--line);
+}
+
+.tool__stat-label {
+  font-size: var(--text-11);
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--text-faint);
+}
+
+.tool__output-list {
+  display: grid;
+  gap: 2px;
+  font-family: var(--font-mono);
+  font-size: var(--text-11);
+}
+
+.tool__reason {
+  font-size: var(--text-12);
+  color: var(--danger);
+}
+
+.tool__footer {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: var(--space-2);
+  padding: var(--space-3) var(--space-4);
+  border-top: 1px solid var(--line);
+}
+
+.tool__footer > :first-child {
+  margin-right: auto;
+}
+
+.token-field {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-1);
+  min-height: 28px;
+  padding: var(--space-1);
+  background: var(--surface);
+  border: 1px solid var(--line-strong);
+  border-radius: var(--radius-control);
+}
+
+.token-field__chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 0 var(--space-1);
+  background: var(--surface-2);
+  border-radius: var(--radius-control);
+  font-size: var(--text-12);
+}
+
+.token-field__input {
+  flex: 1;
+  min-width: 80px;
+  height: 20px;
+  font-size: var(--text-12);
+}

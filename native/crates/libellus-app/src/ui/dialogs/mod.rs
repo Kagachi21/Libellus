@@ -1,0 +1,177 @@
+//! The modal shell: one title, one line of scope, a body and a footer.
+//!
+//! Every overlay in the product goes through this function, which is what makes
+//! "Escape closes the top layer and focus goes back to the control that opened it"
+//! one rule instead of one rule per dialog (`native/docs/ARCHITECTURE.md` §2.4,
+//! `docs/PRD.md` §6.4).
+//!
+//! Escape is not read here. It is read once per frame in `app.rs` and resolved by
+//! `AppState::escape`, which knows the layer order — palette, modal, selection,
+//! mode. A dialog that also read the key would close itself *and* let the state
+//! close something else, so one press would dismiss two layers.
+//!
+//! **The focus trap is not enforced.** Tab can still leave the window and reach the
+//! shell behind it. `docs/PRD.md` §6.4 asks for a trap and this build does not have
+//! one; `native/docs/ACCESSIBILITY.md` records it rather than claiming otherwise.
+
+use eframe::egui;
+
+use crate::state::ui::Modal;
+use crate::state::AppState;
+use crate::theme;
+
+pub mod annotate;
+pub mod assistant;
+pub mod capture;
+pub mod connections;
+pub mod compare;
+pub mod convert;
+pub mod crop;
+pub mod document_tools;
+pub mod import;
+pub mod open;
+pub mod overlay;
+pub mod preflight;
+pub mod print;
+pub mod save;
+pub mod scan;
+pub mod settings;
+pub mod shortcuts;
+pub mod tools;
+
+pub fn show(ctx: &egui::Context, state: &mut AppState) {
+    let Some(modal) = state.ui.modal else {
+        return;
+    };
+
+    let (title, scope) = match modal {
+        Modal::Open => (
+            "Open a PDF",
+            "The file stays on this machine. No network access.",
+        ),
+        Modal::Save if state.ui.save_copy => (
+            "Save a copy",
+            "One write, one collision choice, and no change to the original file.",
+        ),
+        Modal::Save => (
+            "Save document",
+            "One write through the same path every save uses.",
+        ),
+        Modal::Crop => (
+            "Crop pages",
+            "Stage a CropBox change. It is written when you save, not when you close this dialog.",
+        ),
+        Modal::Annotate => (
+            "Add markup",
+            "Stage a mark in the plan. Save writes it with the rest of the document.",
+        ),
+        Modal::Overlay => (
+            "Watermark and stamps",
+            "Stage a baked mark for the next Save. The dialog never writes the PDF.",
+        ),
+        Modal::Tools => (
+            "Tools",
+            "Merge, split, compress, metadata and sanitise. Each button queues one or more new files.",
+        ),
+        Modal::Import => (
+            "Import image",
+            "A saved PNG or a clipboard image becomes one PDF page through the same pixel entry point as scanner pages.",
+        ),
+        Modal::Scan => (
+            "Scan a page",
+            "The scanner API belongs to the operating system. One page becomes a PNG and then one PDF page.",
+        ),
+        Modal::Export => (
+            "Export",
+            "Text, raster and Office files are encoded on the render worker and written by one job.",
+        ),
+        Modal::Print => (
+            "Print",
+            "Impose pages onto sheets and write a print-ready PDF. The operating system's print dialog is the handoff.",
+        ),
+        Modal::Preflight => (
+            "Preflight for offset",
+            "Read-only checks over the page tree. Nothing is changed and no image is rasterised.",
+        ),
+        Modal::Compare => (
+            "Compare documents",
+            "Two files are read on the render worker. Neither file is changed.",
+        ),
+        Modal::DocumentTools => (
+            "Document tools",
+            "Layers, bookmarks, links, fields, redaction and signatures are staged. Save writes them through the one write path.",
+        ),
+        Modal::Assistant => (
+            "Document assistant",
+            "Summaries, questions and translation use extracted text and a pack you imported. No document is uploaded.",
+        ),
+        Modal::Connections => (
+            "Cloud and services",
+            "Connector prerequisites and the client halves of service features. This surface signs in to nothing and sends nothing.",
+        ),
+        Modal::Shortcuts => (
+            "Keyboard shortcuts",
+            "Every command, and the key that runs it.",
+        ),
+        Modal::Settings => ("Settings", "Theme, motion and where files go."),
+        Modal::Capture => (
+            "Capture screen",
+            "Add a captured image as a new page or document.",
+        ),
+    };
+
+    let mut close = false;
+    let mut open_shortcuts = false;
+
+    egui::Window::new(title)
+        .collapsible(false)
+        .resizable(false)
+        .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+        .show(ctx, |ui| {
+            ui.set_min_width(460.0);
+            ui.label(egui::RichText::new(scope).size(theme::TYPE_SMALL));
+            ui.separator();
+
+            match modal {
+                Modal::Open => open::show(ui, state),
+                Modal::Save => save::show(ui, state),
+                Modal::Crop => crop::show(ui, state),
+                Modal::Annotate => annotate::show(ui, state),
+                Modal::Overlay => overlay::show(ui, state),
+                Modal::Tools => tools::show(ui, state),
+                Modal::Import => import::show(ui, state),
+                Modal::Scan => scan::show(ui, state),
+                Modal::Export => convert::show(ui, state),
+                Modal::Print => print::show(ui, state),
+                Modal::Preflight => preflight::show(ui, state),
+                Modal::Compare => compare::show(ui, state),
+                Modal::DocumentTools => document_tools::show(ui, state),
+                Modal::Assistant => assistant::show(ui, state),
+                Modal::Connections => connections::show(ui),
+                Modal::Shortcuts => shortcuts::show(ui),
+                Modal::Settings => settings::show(ui, &mut state.prefs, &mut open_shortcuts),
+                Modal::Capture => capture::show(ui, state),
+            }
+
+            ui.separator();
+            ui.horizontal(|ui| {
+                if ui.button("Close").clicked() {
+                    close = true;
+                }
+                if modal == Modal::Settings && ui.button("Keyboard shortcuts").clicked() {
+                    open_shortcuts = true;
+                }
+            });
+        });
+
+    if open_shortcuts {
+        let return_focus = state.ui.return_focus;
+        state.ui.open_modal(Modal::Shortcuts, return_focus);
+    }
+
+    if close {
+        if let Some(focus) = state.ui.close_modal() {
+            ctx.memory_mut(|memory| memory.request_focus(focus));
+        }
+    }
+}

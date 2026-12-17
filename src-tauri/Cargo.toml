@@ -1,0 +1,37 @@
+[package]
+name = "libellus"
+version = "0.1.0"
+description = "Libellus — a PDF workspace that respects your machine"
+authors = ["Libellus contributors"]
+edition = "2021"
+rust-version = "1.77"
+
+[lib]
+name = "libellus_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+tauri-plugin-dialog = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+lopdf = "0.34"
+thiserror = "2"
+# Document bytes cross the IPC boundary as base64. This is the only reason the
+# crate is here; nothing else in the backend encodes or decodes anything.
+base64 = "0.22"
+
+# Deliberately absent, and must stay absent: any HTTP client, tauri-plugin-fs,
+# tauri-plugin-shell, tauri-plugin-http. The application has no network
+# capability and no filesystem capability exposed to the WebView; every byte
+# moves through the commands in src/commands/.
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"

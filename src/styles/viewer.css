@@ -1,0 +1,312 @@
+/* The viewer: pages, the text layer, the search bar, the page indicator and the
+   thumbnails.
+
+   Two rules that are load-bearing:
+   - The page surface is #FFFFFF in both themes, with no dimming and no opacity.
+     A PDF is a sheet of paper; tinting it is a lie about the document.
+   - Everything positioned inside a page is positioned by `geometry.ts` and
+     handed in as inline style. Nothing in this file does rotation arithmetic. */
+
+.canvas {
+  position: relative;
+}
+
+/* The scroll container and the indicator live in the same cell; the indicator is
+   positioned against this wrapper so it stays put while the pages scroll. */
+.viewer {
+  position: relative;
+  display: grid;
+  min-height: 0;
+  overflow: hidden;
+  background: var(--canvas);
+}
+
+.viewer__error {
+  align-self: start;
+  max-width: 480px;
+  margin: var(--space-6) auto;
+  padding: 0 var(--space-4);
+}
+
+.viewer__column {
+  position: relative;
+  margin: 0 auto;
+}
+
+/* A page: the only element outside overlays that carries a shadow. */
+.page {
+  position: absolute;
+  overflow: hidden;
+  background: #ffffff;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-focus);
+  box-shadow: var(--shadow-page);
+}
+
+.page__canvas {
+  display: block;
+  width: 100%;
+  height: 100%;
+}
+
+/* The loading line sits at the page's top edge, inside the paper, so it never
+   shifts the layout when the canvas resolves. */
+.page__loading {
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: 1px;
+  overflow: hidden;
+  background: var(--line);
+}
+
+.page__loading::after {
+  content: '';
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: 30%;
+  height: 100%;
+  background: var(--accent);
+  animation: page-sweep 1100ms ease-out infinite;
+}
+
+@keyframes page-sweep {
+  from {
+    transform: translateX(-100%);
+  }
+  to {
+    transform: translateX(400%);
+  }
+}
+
+.page[data-failed='true'] .page__failed {
+  display: block;
+}
+
+.page__failed {
+  display: none;
+  position: absolute;
+  inset: 0;
+  padding: var(--space-4);
+  font-family: var(--font-mono);
+  font-size: var(--text-11);
+  color: var(--text-faint);
+}
+
+/* ------------------------------------------------------------ text layer --- */
+
+.text-layer {
+  position: absolute;
+  inset: 0;
+  overflow: hidden;
+  user-select: text;
+  cursor: text;
+}
+
+.text-layer__span {
+  position: absolute;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  white-space: pre;
+  color: transparent;
+  cursor: text;
+  transform-origin: 0 0;
+  line-height: 1;
+}
+
+/* A matched item takes a wash; the active match takes the accent. The span is
+   scaled, so the background scales with the glyphs it sits behind. */
+.text-layer__span[data-match='true'] {
+  background: var(--accent-wash);
+}
+
+.text-layer__span[data-match='active'] {
+  background: var(--accent);
+}
+
+/* ------------------------------------------------------------- search bar --- */
+
+.searchbar {
+  position: absolute;
+  top: var(--space-3);
+  right: var(--space-3);
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  width: 240px;
+  padding: var(--space-2);
+  background: var(--surface);
+  border: 1px solid var(--line-strong);
+  border-radius: var(--radius-panel);
+  z-index: 5;
+}
+
+.searchbar__input {
+  flex: 1;
+  min-width: 0;
+  height: 24px;
+  padding: 0 var(--space-1);
+  background: var(--bg);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-control);
+  font-size: var(--text-12);
+  color: var(--text);
+}
+
+.searchbar__count {
+  font-family: var(--font-mono);
+  font-size: var(--text-11);
+  font-variant-numeric: tabular-nums;
+  color: var(--text-faint);
+  white-space: nowrap;
+}
+
+.searchbar__empty {
+  font-size: var(--text-11);
+  color: var(--text-faint);
+  white-space: nowrap;
+}
+
+/* --------------------------------------------------------- page indicator --- */
+
+.page-indicator {
+  position: absolute;
+  left: 50%;
+  bottom: var(--space-4);
+  transform: translateX(-50%);
+  padding: var(--space-1) var(--space-2);
+  background: var(--surface);
+  border: 1px solid var(--line-strong);
+  border-radius: var(--radius-control);
+  font-family: var(--font-mono);
+  font-size: var(--text-11);
+  font-variant-numeric: tabular-nums;
+  color: var(--text-muted);
+  pointer-events: none;
+  opacity: 1;
+  transition: opacity var(--motion) ease-out;
+  z-index: 4;
+}
+
+.page-indicator[data-visible='false'] {
+  opacity: 0;
+  pointer-events: none;
+}
+
+.page-indicator form {
+  display: flex;
+  align-items: center;
+  gap: var(--space-1);
+  margin: 0;
+}
+
+.page-indicator__button {
+  color: inherit;
+  font: inherit;
+  font-variant-numeric: tabular-nums;
+}
+
+.page-indicator__input {
+  width: 44px;
+  height: 18px;
+  padding: 0 var(--space-1);
+  background: var(--bg);
+  border: 1px solid var(--line-strong);
+  border-radius: var(--radius-control);
+  font-family: var(--font-mono);
+  font-size: var(--text-11);
+  font-variant-numeric: tabular-nums;
+  color: var(--text);
+  text-align: right;
+}
+
+.page-indicator__total {
+  font-family: var(--font-mono);
+  font-size: var(--text-11);
+  font-variant-numeric: tabular-nums;
+  color: var(--text-faint);
+}
+
+/* -------------------------------------------------------------- thumbnails --- */
+
+.thumb {
+  display: grid;
+  gap: var(--space-1);
+  justify-items: center;
+  width: 100%;
+}
+
+.thumb__frame {
+  display: grid;
+  place-items: center;
+  width: 100%;
+  overflow: hidden;
+  background: #ffffff;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-focus);
+}
+
+.thumb__canvas {
+  display: block;
+  width: 100%;
+  height: auto;
+}
+
+.thumb[data-current='true'] .thumb__frame {
+  border-color: var(--accent);
+}
+
+.thumb__number {
+  font-family: var(--font-mono);
+  font-size: var(--text-11);
+  font-variant-numeric: tabular-nums;
+  color: var(--text-faint);
+}
+
+.thumb[data-current='true'] .thumb__number {
+  color: var(--accent);
+}
+
+/* --------------------------------------------------------- search results --- */
+
+.search-results {
+  display: grid;
+  gap: var(--space-1);
+  padding: var(--space-2);
+}
+
+.search-results__row {
+  display: grid;
+  gap: 2px;
+  width: 100%;
+  padding: var(--space-1) var(--space-2);
+  border-radius: var(--radius-control);
+  text-align: left;
+}
+
+.search-results__row:hover {
+  background: var(--surface-2);
+}
+
+.search-results__page {
+  font-family: var(--font-mono);
+  font-size: var(--text-11);
+  color: var(--text-faint);
+}
+
+.search-results__snippet {
+  font-size: var(--text-12);
+  color: var(--text-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.search-results__empty {
+  padding: var(--space-2);
+  font-size: var(--text-12);
+  color: var(--text-faint);
+}

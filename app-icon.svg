@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512" role="img" aria-label="Libellus">
+  <rect width="512" height="512" rx="96" fill="#1C1C1E" />
+  <path
+    d="M168 112h128l64 64v224a24 24 0 0 1-24 24H168a24 24 0 0 1-24-24V136a24 24 0 0 1 24-24z"
+    fill="none"
+    stroke="#F2F2F7"
+    stroke-width="16"
+    stroke-linejoin="round"
+  />
+  <path d="M296 112v64h64" fill="none" stroke="#F2F2F7" stroke-width="16" stroke-linejoin="round" />
+  <path
+    d="M200 248h96M200 296h96M200 344h64"
+    fill="none"
+    stroke="#F2F2F7"
+    stroke-width="16"
+    stroke-linecap="round"
+  />
+</svg>

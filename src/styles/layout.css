@@ -1,0 +1,736 @@
+/* Structure. One CSS grid per screen, no absolute positioning, no floats, no
+   negative margins holding anything together. Every colour here is a token or
+   #FFFFFF; every length comes from tokens.css or a percentage.
+
+   Two shells live in this file: the Home screen and the Workspace. They share
+   the type and the hairlines and nothing else, because they are different
+   products: one is a front door, the other is a desk. */
+
+/* ================================================================== Home === */
+
+.home {
+  display: grid;
+  grid-template-rows: var(--home-header-h) minmax(0, 1fr) var(--home-footer-h);
+  height: 100%;
+  background: var(--bg);
+}
+
+.home__header {
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+  padding: 0 var(--space-5);
+  border-bottom: 1px solid var(--line);
+}
+
+.home__brand {
+  font-family: var(--font-display);
+  font-size: var(--text-16);
+  font-weight: 400;
+  letter-spacing: 0.01em;
+  color: var(--text);
+}
+
+.home__divider {
+  width: 1px;
+  height: 16px;
+  background: var(--line);
+}
+
+.home__tagline {
+  font-size: var(--text-11);
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--text-muted);
+}
+
+.home__header-actions {
+  margin-left: auto;
+  display: flex;
+  align-items: center;
+  gap: var(--space-1);
+}
+
+.home__main {
+  overflow-y: auto;
+  min-height: 0;
+}
+
+.home__content {
+  width: 100%;
+  max-width: 720px;
+  margin: 0 auto;
+  padding: 96px var(--space-5) var(--space-7);
+}
+
+.home__headline {
+  font-family: var(--font-display);
+  font-size: var(--text-28);
+  font-weight: 400;
+  letter-spacing: -0.01em;
+  color: var(--text);
+}
+
+.home__subline {
+  margin-top: var(--space-2);
+  font-size: var(--text-13);
+  color: var(--text-muted);
+}
+
+.home__status {
+  margin-top: var(--space-3);
+  font-size: var(--text-12);
+  color: var(--text-faint);
+}
+
+.home__error {
+  margin-top: var(--space-4);
+}
+
+.home__footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+  padding: 0 var(--space-5);
+  border-top: 1px solid var(--line);
+  font-size: var(--text-11);
+  color: var(--text-faint);
+}
+
+.home__version {
+  font-family: var(--font-mono);
+  font-size: var(--text-11);
+  color: var(--text-faint);
+}
+
+/* ============================================================== Drop zone === */
+
+.dropzone {
+  display: grid;
+  place-items: center;
+  height: 168px;
+  margin-top: var(--space-6);
+  background: var(--surface-2);
+  border: 1px dashed var(--line-strong);
+  border-radius: var(--radius-panel);
+}
+
+/* Dragging is a state, not an animation: the border goes solid and the surface
+   takes a wash of the accent. Nothing scales. */
+.dropzone[data-dragging="true"] {
+  border-style: solid;
+  border-color: var(--accent);
+  background: var(--accent-wash);
+}
+
+.dropzone__inner {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: var(--space-3);
+}
+
+.dropzone__icon {
+  color: var(--text-faint);
+}
+
+.dropzone__label {
+  font-size: var(--text-13);
+  color: var(--text-muted);
+}
+
+/* ================================================================ Recent === */
+
+.recent {
+  margin-top: var(--space-7);
+}
+
+.recent__header {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: var(--space-3);
+  padding-bottom: var(--space-2);
+  border-bottom: 1px solid var(--line);
+}
+
+.recent__list {
+  display: grid;
+}
+
+.recent__empty {
+  display: grid;
+  gap: var(--space-1);
+  padding: var(--space-4) 0;
+}
+
+.recent__empty-title {
+  font-size: var(--text-13);
+  color: var(--text);
+}
+
+.recent__empty-hint {
+  font-size: var(--text-12);
+  color: var(--text-muted);
+}
+
+.recent-row {
+  display: grid;
+  grid-template-columns:
+    20px minmax(0, 1fr) auto var(--time-col-w) var(--row-actions-w);
+  align-items: center;
+  height: var(--recent-row-h);
+  border-bottom: 1px solid var(--line);
+}
+
+.recent-row:hover {
+  background: var(--surface-2);
+}
+
+/* The focus ring belongs to the row's own button, inset by 2px so it sits inside
+   the hairline rather than straddling it. The ring itself is defined in
+   primitives.css and is never removed. */
+.recent-row__open:focus-visible {
+  outline-offset: -2px;
+}
+
+.recent-row__open {
+  grid-column: 1 / 3;
+  display: grid;
+  grid-template-columns: 20px minmax(0, 1fr);
+  align-items: center;
+  gap: var(--space-2);
+  height: 100%;
+  min-width: 0;
+  text-align: left;
+}
+
+.recent-row__icon {
+  display: flex;
+  align-items: center;
+  color: var(--text-faint);
+}
+
+.recent-row__text {
+  display: grid;
+  min-width: 0;
+}
+
+.recent-row__name {
+  font-size: var(--text-13);
+  color: var(--text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.recent-row__path {
+  font-size: var(--text-11);
+  color: var(--text-faint);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.recent-row__size {
+  grid-column: 3;
+  padding-left: var(--space-3);
+  font-family: var(--font-mono);
+  font-size: var(--text-11);
+  font-variant-numeric: tabular-nums;
+  color: var(--text-muted);
+  text-align: right;
+}
+
+.recent-row__time {
+  grid-column: 4;
+  font-size: var(--text-11);
+  color: var(--text-faint);
+  text-align: right;
+}
+
+.recent-row__actions {
+  grid-column: 5;
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: var(--space-1);
+  padding-right: var(--space-1);
+  opacity: 0;
+}
+
+.recent-row:hover .recent-row__actions,
+.recent-row:focus-within .recent-row__actions {
+  opacity: 1;
+}
+
+.recent-row[data-missing="true"] .recent-row__name {
+  color: var(--text-faint);
+}
+
+.recent-row[data-missing="true"] .recent-row__actions {
+  opacity: 1;
+}
+
+/* ================================================================ Shell === */
+
+.shell {
+  display: grid;
+  grid-template-rows: var(--shell-header-h) minmax(0, 1fr) var(--status-h);
+  height: 100%;
+  background: var(--bg);
+}
+
+.shell__body {
+  --rail-col: var(--rail-w);
+  --inspector-col: 0px;
+  display: grid;
+  grid-template-columns: var(--rail-col) minmax(0, 1fr) var(--inspector-col);
+  min-height: 0;
+}
+
+.shell[data-rail="collapsed"] .shell__body {
+  --rail-col: var(--rail-w-collapsed);
+}
+
+.shell[data-inspector="open"] .shell__body {
+  --inspector-col: var(--inspector-w);
+}
+
+.shell__main {
+  position: relative;
+  display: grid;
+  grid-template-rows: var(--toolbar-h) minmax(0, 1fr);
+  min-width: 0;
+  min-height: 0;
+}
+
+/* ============================================================= Title bar === */
+
+.titlebar {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
+  align-items: center;
+  gap: var(--space-3);
+  padding: 0 var(--space-2);
+  background: var(--surface);
+  border-bottom: 1px solid var(--line);
+}
+
+.titlebar__left {
+  display: flex;
+  align-items: center;
+  gap: var(--space-1);
+  min-width: 0;
+}
+
+.titlebar__title {
+  font-size: var(--text-12);
+  color: var(--text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.titlebar__suffix {
+  color: var(--text-faint);
+}
+
+/* The textual dirty signal. The dot alone would be colour-only. */
+.titlebar__unsaved {
+  flex: none;
+  font-size: var(--text-11);
+  color: var(--accent);
+  white-space: nowrap;
+}
+
+.titlebar__dirty {
+  display: inline-block;
+  width: 4px;
+  height: 4px;
+  margin-left: 6px;
+  vertical-align: middle;
+  background: var(--accent);
+  border-radius: var(--radius-focus);
+}
+
+.titlebar__center {
+  justify-self: center;
+}
+
+.titlebar__right {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: var(--space-2);
+}
+
+.titlebar__hint {
+  font-family: var(--font-mono);
+  font-size: var(--text-11);
+  color: var(--text-faint);
+}
+
+/* =============================================================== Toolbar === */
+
+.toolbar {
+  display: flex;
+  align-items: center;
+  gap: 0;
+  padding: 0 var(--space-3);
+  background: var(--surface);
+  border-bottom: 1px solid var(--line);
+}
+
+.toolbar__group {
+  display: flex;
+  align-items: center;
+  gap: var(--space-1);
+}
+
+.toolbar__group--end {
+  margin-left: auto;
+}
+
+.toolbar__divider {
+  width: 1px;
+  height: 20px;
+  margin: 0 var(--space-3);
+  background: var(--line);
+}
+
+.toolbar__zoom {
+  min-width: 44px;
+  font-family: var(--font-mono);
+  font-size: var(--text-11);
+  font-variant-numeric: tabular-nums;
+  color: var(--text-muted);
+  text-align: center;
+}
+
+.toolbar__selection {
+  margin-right: var(--space-2);
+  font-size: var(--text-11);
+  font-variant-numeric: tabular-nums;
+  color: var(--text-muted);
+  white-space: nowrap;
+}
+
+/* ================================================================== Rail === */
+
+.rail {
+  display: grid;
+  grid-template-rows: auto minmax(0, 1fr);
+  min-width: 0;
+  background: var(--surface);
+  border-right: 1px solid var(--line);
+}
+
+.rail__header {
+  display: flex;
+  align-items: center;
+  padding: var(--space-2);
+  border-bottom: 1px solid var(--line);
+}
+
+.rail__toggle {
+  margin-left: auto;
+}
+
+.rail__list {
+  display: grid;
+  align-content: start;
+  gap: var(--space-2);
+  padding: var(--space-2);
+  overflow-y: auto;
+  min-height: 0;
+}
+
+.rail__collapsed {
+  display: grid;
+  align-content: start;
+  justify-items: center;
+  gap: var(--space-1);
+  padding: var(--space-2) 0;
+}
+
+/* ================================================================ Canvas === */
+
+/* Only the scroller lives here now. The page column, the pages, the text layer
+   and the thumbnails are all owned by viewer.css. */
+.canvas {
+  overflow: auto;
+  min-height: 0;
+  padding: var(--space-5) 0 var(--space-7);
+  background: var(--canvas);
+}
+
+/* ============================================================= Inspector === */
+
+.inspector {
+  overflow-y: auto;
+  min-height: 0;
+  background: var(--surface);
+  border-left: 1px solid var(--line);
+}
+
+.inspector__section {
+  padding: var(--space-3);
+  border-bottom: 1px solid var(--line);
+}
+
+.inspector__list {
+  display: grid;
+  margin-top: var(--space-2);
+}
+
+.inspector__row {
+  display: grid;
+  grid-template-columns: 96px minmax(0, 1fr);
+  align-items: center;
+  height: 28px;
+  border-bottom: 1px solid var(--line);
+}
+
+.inspector__row:last-child {
+  border-bottom: 0;
+}
+
+.inspector__key {
+  font-size: var(--text-11);
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--text-faint);
+}
+
+.inspector__value {
+  font-family: var(--font-mono);
+  font-size: var(--text-12);
+  font-variant-numeric: tabular-nums;
+  color: var(--text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.inspector__footer {
+  padding: var(--space-3);
+}
+
+/* ============================================================ Status bar === */
+
+.statusbar {
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+  padding: 0 var(--space-3);
+  background: var(--surface);
+  border-top: 1px solid var(--line);
+  font-family: var(--font-mono);
+  font-size: var(--text-11);
+  font-variant-numeric: tabular-nums;
+  color: var(--text-muted);
+}
+
+.statusbar__separator {
+  color: var(--text-faint);
+}
+
+.statusbar__end {
+  margin-left: auto;
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+}
+
+/* ============================================================== Overlays === */
+
+.toast-stack {
+  position: fixed;
+  right: var(--space-4);
+  bottom: calc(var(--status-h) + var(--space-4));
+  display: grid;
+  gap: var(--space-2);
+  justify-items: end;
+  z-index: 20;
+}
+
+.toast {
+  display: grid;
+  gap: var(--space-1);
+  min-width: 240px;
+  max-width: 360px;
+  padding: var(--space-3);
+  background: var(--surface);
+  border: 1px solid var(--line-strong);
+  border-radius: var(--radius-panel);
+  box-shadow: var(--shadow-overlay);
+}
+
+.toast__message {
+  font-size: var(--text-13);
+  color: var(--text);
+}
+
+.toast__detail {
+  font-family: var(--font-mono);
+  font-size: var(--text-11);
+  color: var(--text-faint);
+  overflow-wrap: anywhere;
+}
+
+.toast__action {
+  justify-self: start;
+  color: var(--accent);
+  text-decoration-color: var(--accent);
+}
+
+.dialog-backdrop {
+  position: fixed;
+  inset: 0;
+  display: grid;
+  place-items: center;
+  background: var(--scrim);
+  /* Above the tool, palette and settings backdrops: a confirmation raised by a
+     modal must be visible and clickable, not buried under it. */
+  z-index: 80;
+}
+
+.dialog {
+  display: grid;
+  gap: var(--space-3);
+  width: 400px;
+  max-width: calc(100vw - var(--space-7));
+  padding: var(--space-4);
+  background: var(--surface);
+  border: 1px solid var(--line-strong);
+  border-radius: var(--radius-panel);
+  box-shadow: var(--shadow-overlay);
+}
+
+.dialog__title {
+  font-size: var(--text-14);
+  color: var(--text);
+}
+
+.dialog__body {
+  font-size: var(--text-13);
+  color: var(--text-muted);
+  overflow-wrap: anywhere;
+}
+
+.dialog__actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: var(--space-2);
+}
+
+.error-panel {
+  display: grid;
+  gap: var(--space-2);
+  padding: var(--space-4);
+  background: var(--surface);
+  border: 1px solid var(--line-strong);
+  border-radius: var(--radius-panel);
+}
+
+.error-panel__cause {
+  font-size: var(--text-13);
+  color: var(--text);
+}
+
+.error-panel__path {
+  font-family: var(--font-mono);
+  font-size: var(--text-11);
+  color: var(--text-faint);
+  overflow-wrap: anywhere;
+}
+
+.error-panel__actions {
+  display: flex;
+  gap: var(--space-2);
+}
+
+.progress-line {
+  height: 2px;
+  overflow: hidden;
+  background: var(--line);
+}
+
+.progress-line__bar {
+  height: 100%;
+  width: 100%;
+  background: var(--accent);
+  transform-origin: left center;
+}
+
+.progress-line[data-indeterminate="true"] .progress-line__bar {
+  width: 40%;
+  animation: progress-sweep 1200ms ease-out infinite;
+}
+
+@keyframes progress-sweep {
+  from {
+    transform: translateX(-100%);
+  }
+  to {
+    transform: translateX(250%);
+  }
+}
+
+.menu {
+  position: relative;
+}
+
+.menu__panel {
+  position: absolute;
+  top: calc(100% + var(--space-1));
+  right: 0;
+  display: grid;
+  min-width: 200px;
+  padding: var(--space-1);
+  background: var(--surface);
+  border: 1px solid var(--line-strong);
+  border-radius: var(--radius-panel);
+  box-shadow: var(--shadow-overlay);
+  z-index: 40;
+}
+
+.menu__item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+  height: 28px;
+  padding: 0 var(--space-2);
+  border-radius: var(--radius-control);
+  font-size: var(--text-13);
+  color: var(--text);
+}
+
+.menu__item:hover:not(:disabled) {
+  background: var(--surface-2);
+}
+
+.menu__item:disabled {
+  opacity: 0.4;
+}
+
+.menu__hint {
+  font-family: var(--font-mono);
+  font-size: var(--text-11);
+  color: var(--text-faint);
+}
+
+/* Screen-reader-only text: present in the accessibility tree, absent visually. */
+.visually-hidden {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+  border: 0;
+}

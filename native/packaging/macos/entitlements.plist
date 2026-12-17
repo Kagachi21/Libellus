@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <!--
+      Hardened-runtime entitlements for the Developer ID build.
+
+      The app is not sandboxed: it is distributed outside the Mac App Store and
+      opens files the user picks with the native dialog. pdfium is loaded as a
+      dylib from Contents/MacOS/vendor/pdfium/<platform>/ and is signed with the
+      same Developer ID identity before the bundle is signed, so library
+      validation accepts it without an exception. If a future build signs the
+      dylib with a different identity, add com.apple.security.cs.disable-library-validation
+      here and record why; do not add it pre-emptively.
+    -->
+    <key>com.apple.security.cs.allow-jit</key>
+    <false/>
+</dict>
+</plist>

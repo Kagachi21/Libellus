@@ -1,0 +1,18 @@
+# Node
+node_modules/
+dist/
+.vite/
+*.tsbuildinfo
+
+# Rust / Tauri
+src-tauri/target/
+src-tauri/gen/
+
+# Generated icon set (produced by `npm run icon` from app-icon.svg)
+src-tauri/icons/
+
+# Local tooling
+.workbuddy-ai/
+.DS_Store
+Thumbs.db
+*.log

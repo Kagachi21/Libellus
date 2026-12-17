@@ -1,0 +1,23 @@
+[package]
+name = "libellus-sign"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Detached PKCS#7 signatures over a PKCS#12 signer, for Libellus FR-105. Pure Rust, no native library, no network, no trust store."
+
+[dependencies]
+# RustCrypto primitives only. Each is pure Rust and has no native library, so
+# the workspace still builds with nothing installed. PKCS#12 parsing, the CMS
+# assembly and the certificate reader are written here, on top of these
+# primitives; the ASN.1 layout is the part this crate owns.
+# [VERIFY] The version strings live in the workspace manifest and are guesses,
+# like every other dependency in this workspace: nothing here has been
+# compiled. The API calls this crate makes are listed in src/lib.rs so a
+# mismatch is corrected in one place.
+sha1 = { workspace = true }
+sha2 = { workspace = true }
+hmac = { workspace = true }
+aes = { workspace = true }
+des = { workspace = true }
+rsa = { workspace = true }

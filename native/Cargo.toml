@@ -1,0 +1,122 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/libellus-core",
+    "crates/libellus-render",
+    "crates/libellus-app",
+    "crates/libellus-cli",
+    "crates/libellus-sign",
+    "crates/libellus-text",
+    "crates/libellus-net",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.75"
+license = "MIT OR Apache-2.0"
+authors = ["Libellus"]
+
+# One version per dependency for the whole workspace. No member may repeat a
+# version string: a member writes `serde = { workspace = true }` and the version
+# is decided here, once.
+[workspace.dependencies]
+# The PDF object model. Pure Rust, no native library, no unsafe of its own, so it
+# is the one PDF dependency `libellus-core` is allowed: it keeps the crate
+# testable on a machine with no pdfium. Default features only — a feature list
+# guessed here would be a claim nobody can check without a compiler, and
+# `/FlateDecode` support is a `[VERIFY]` question, not a decision to take now.
+lopdf = "0.34"
+# [VERIFY] The version is a guess: nothing here has been compiled and no
+# pdfium binary is present. If the API differs, correct only library.rs,
+# doc.rs, raster.rs and text.rs; geometry.rs and adapter.rs stay free of
+# pdfium types. See crates/libellus-render/src/VERIFY.md.
+pdfium-render = "0.8"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# One leaf codec for the three Tier A features that take a PNG from a person:
+# quick-sign images, screenshots and exported page rasters. It is a decoder and
+# encoder of one format, not an image pipeline, and it adds no native library.
+png = "0.17"
+# T-42: the one JPEG encoder, used only when pages leave as JPEG files. The
+# import path still has no JPEG decoder, so embedded JPEGs remain byte-exact and
+# a JPEG cannot become a page through the pixel path. Pure Rust, no native
+# library. [VERIFY] The 0.6 API is checked against docs.rs; `encode` takes u16
+# dimensions and consumes the encoder.
+jpeg-encoder = "0.6"
+# FR-44: real DEFLATE compression for the compress command's stream and image
+# pass. Pure Rust (miniz_oxide), no native library, so the crate still builds
+# with nothing installed. The stored-block writer in `pdf::zlib` stays for the
+# deterministic paths that must not depend on an encoder.
+flate2 = "1"
+# FR-64: OS randomness for the AES-256 file key, salts and initialisation
+# vectors. A thin wrapper over the operating system's generator; no unsafe in
+# this workspace.
+getrandom = "0.2"
+# Declared and not depended on. `error.rs` hand-writes `Display` and
+# `std::error::Error`, which is V18's documented fallback, so no crate in the
+# workspace names this crate and it is not in the build graph — a
+# `[workspace.dependencies]` entry decides a version, it does not add a
+# dependency. The line stays so that the one version string lives here if a later
+# crate needs it; see `native/docs/DEVIATIONS.md` V18.
+thiserror = "2"
+
+# FR-105: the RustCrypto primitives `libellus-sign` is built on. Pure Rust, no
+# native library, so the workspace still builds with nothing installed. The
+# version strings are [VERIFY] guesses, like every other dependency here:
+# nothing has been compiled, and a mismatch is corrected in `libellus-sign`'s
+# own modules rather than at a call site.
+sha1 = "0.10"
+sha2 = "0.10"
+hmac = "0.12"
+aes = "0.8"
+des = "0.8"
+rsa = "0.9"
+
+# The window. `libellus-app` is the only member that names these two, and it is
+# the only crate in the workspace allowed a window (ADR-11).
+#
+# [VERIFY] Both version strings are guesses: nothing here has been compiled and no
+# lockfile pins either. The two must stay identical, because eframe re-exports its
+# own egui and a mismatch compiles two egui crates whose types are not
+# interchangeable — every `egui::Context` in the app then has the wrong type.
+# Fallback if 0.31 does not exist or its API differs: pin the nearest published
+# eframe, make egui match it exactly, and confine the correction to
+# `crates/libellus-app/src/main.rs` and `app.rs`. `[VERIFY]` markers in
+# `theme.rs` name the two egui APIs that moved between 0.29 and 0.31.
+#
+# `default-features = false` selects wgpu, which PRD v1.1 §2 names as the backend,
+# instead of the glow default. The platform features are listed explicitly because
+# a default-features build would otherwise be the only way to get a window on
+# Linux. `default_fonts` is required: `theme.rs` removes the emoji families from
+# the font set, and it can only remove what is there.
+eframe = { version = "0.31", default-features = false, features = ["accesskit", "default_fonts", "persistence", "wgpu", "wayland", "x11"] }
+egui = "0.31"
+
+# FR-115: the web build only. `libellus-app` names these under
+# `[target.'cfg(target_arch = "wasm32")'.dependencies]`, so the desktop build's
+# dependency graph is unchanged. `wasm-bindgen` must match the version eframe's
+# wasm path expects; the strings are [VERIFY] guesses like the rest, and a
+# mismatch is corrected here once rather than in each member.
+wasm-bindgen = "0.2"
+wasm-bindgen-futures = "0.4"
+js-sys = "0.3"
+web-sys = { version = "0.3", features = ["Document", "Element", "Event", "EventTarget", "File", "FileList", "FileReader", "HtmlCanvasElement", "HtmlElement", "HtmlInputElement", "Window"] }
+
+[profile.release]
+# The render thread and the job thread each run every command inside
+# `std::panic::catch_unwind` so a panic becomes
+# `Event::JobDone { ok: false, code: Internal }` instead of a hung window.
+# `catch_unwind` is a no-op under `panic = "abort"`, so the strategy is pinned
+# to `unwind` here and the ~200 KB size saving is given up deliberately.
+# (PLAN.md §8 [VERIFY] V19, recorded in `native/docs/DEVIATIONS.md`.)
+panic = "unwind"
+# The four keys `ARCHITECTURE.md` §2.1 requires. They are also the terms the 45 MB
+# installer budget in PRD v1.1 §5 is argued from: `opt-level = "s"` because the
+# hot path is pdfium and egui rather than this crate, `lto` and one codegen unit
+# because a slow release build is paid once per platform rather than per
+# developer edit, and `strip` because debug symbols are not shipped.
+opt-level = "s"
+lto = true
+codegen-units = 1
+strip = true

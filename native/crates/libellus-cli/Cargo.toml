@@ -1,0 +1,26 @@
+[package]
+name = "libellus-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "The headless Libellus command surface: probe, pages, merge, split, rotate, convert and inspect. No window, no display. `probe --render` and `convert --format pptx` bind pdfium."
+
+[dependencies]
+libellus-core = { path = "../libellus-core" }
+# Called by `probe --render` and by `convert --format pptx`. Both construct it
+# only when pixels are actually needed, so a machine with no pdfium still runs
+# every structural subcommand; the missing library is reported as status 78
+# through `cmd/mod.rs`'s shared mapping. `text` and `ocr` take the same path when
+# they arrive.
+libellus-render = { path = "../libellus-render" }
+# `sign --cert` opens a PKCS#12 signer, so the CLI names the crate that reads
+# one. It is the same crate `libellus-core` already depends on for FR-105.
+libellus-sign = { path = "../libellus-sign" }
+# `inspect` reports the object model, so it names the object model's types. The
+# crate is already a `[workspace.dependencies]` entry: this is not a new
+# dependency, it is the same version the engine uses, and the alternative would
+# be for `libellus-core` to grow a reporting API it has no other use for.
+lopdf = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }

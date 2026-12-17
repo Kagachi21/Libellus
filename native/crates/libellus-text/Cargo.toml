@@ -1,0 +1,10 @@
+[package]
+name = "libellus-text"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Text primitives for Libellus FR-106: bidi reordering, Arabic shaping, TrueType metrics and glyph subsetting. No pdfium, no egui, no dependency on libellus-core."
+
+[dependencies]
+# Deliberately empty. The crate is pure std so it can be tested anywhere.

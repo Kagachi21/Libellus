@@ -1,0 +1,136 @@
+/* Organize mode. Tiles are cards; the grid is a grid, not an absolutely
+   positioned canvas. Every colour is a token and every radius is 4px or 8px. */
+
+.organize {
+  display: grid;
+  grid-template-rows: auto minmax(0, 1fr);
+  min-height: 0;
+  background: var(--canvas);
+}
+
+.batch-bar {
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+  height: 40px;
+  padding: 0 var(--space-4);
+  background: var(--surface);
+  border-bottom: 1px solid var(--line);
+}
+
+.batch-bar__count {
+  font-size: var(--text-13);
+  font-variant-numeric: tabular-nums;
+  color: var(--text);
+}
+
+.batch-bar__range {
+  font-family: var(--font-mono);
+  font-size: var(--text-11);
+  font-variant-numeric: tabular-nums;
+  color: var(--text-faint);
+}
+
+.batch-bar .button:last-of-type {
+  margin-left: auto;
+}
+
+.organize__scroll {
+  overflow: auto;
+  min-height: 0;
+  padding: var(--space-5);
+}
+
+.organize__grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, 120px);
+  gap: var(--space-4);
+  justify-content: center;
+  align-content: start;
+}
+
+.tile {
+  list-style: none;
+}
+
+.tile__surface {
+  position: relative;
+  display: grid;
+  gap: var(--space-1);
+  width: 120px;
+  padding: var(--space-2);
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-control);
+  text-align: left;
+  transition: opacity var(--motion) ease-out, transform var(--motion) ease-out;
+}
+
+.tile__surface:hover {
+  background: var(--surface-2);
+}
+
+.tile[data-selected="true"] .tile__surface {
+  border: 2px solid var(--accent);
+  padding: 7px;
+}
+
+.tile[data-anchor="true"] .tile__surface {
+  border-left: 3px solid var(--accent);
+}
+
+.tile[data-dragging="true"] .tile__surface {
+  opacity: 0.5;
+}
+
+/* The insertion rule sits in the grid gap, not inside a tile. */
+.tile[data-insertion="true"]::before {
+  content: '';
+  position: absolute;
+  top: calc(-1 * var(--space-2));
+  left: 0;
+  right: 0;
+  height: 2px;
+  background: var(--accent);
+}
+
+.tile {
+  position: relative;
+}
+
+.tile__frame {
+  display: grid;
+  place-items: center;
+  width: 100%;
+  overflow: hidden;
+  background: #ffffff;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-focus);
+}
+
+.tile__canvas {
+  display: block;
+  width: 100%;
+  height: 100%;
+}
+
+.tile__number {
+  font-family: var(--font-mono);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-muted);
+  text-align: right;
+}
+
+.tile__rotation {
+  position: absolute;
+  top: var(--space-1);
+  right: var(--space-1);
+  padding: 0 4px;
+  background: var(--surface-2);
+  border-radius: var(--radius-focus);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-muted);
+}

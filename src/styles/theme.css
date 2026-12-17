@@ -1,0 +1,33 @@
+/* Applying the palette to the document. Colour values live in `tokens.css`;
+   this file only decides where they land, so a theme switch is one attribute on
+   `<html>` and no component work.
+
+   `main.tsx` sets that attribute before React renders, which is what stops the
+   window flashing the wrong theme for a frame. */
+
+html {
+  background: var(--bg);
+}
+
+body {
+  background: var(--bg);
+  color: var(--text);
+}
+
+#root {
+  isolation: isolate;
+  background: var(--bg);
+}
+
+/* Scrollbars follow the theme without being restyled into a design element. */
+* {
+  scrollbar-color: var(--line-strong) transparent;
+}
+
+/* A number in this product is always read in a column, so every number is
+   tabular. Applied here once rather than per component. */
+.numeric,
+time,
+output {
+  font-variant-numeric: tabular-nums;
+}

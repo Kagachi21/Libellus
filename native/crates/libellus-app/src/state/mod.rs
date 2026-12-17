@@ -1,0 +1,4745 @@
+//! The application state, and the one place a command is executed.
+//!
+//! `AppState` is an aggregate, not a singleton: `app.rs` owns exactly one and
+//! passes `&mut` down. There is no global mutable state anywhere in this crate,
+//! which is what lets the close rule, the registry predicates and the screen
+//! routing be tested without a window.
+//!
+//! The frame order is the one `native/docs/ARCHITECTURE.md` §2.4 states — input,
+//! then state, then paint — and it is enforced by the shape of this type rather
+//! than by discipline: `run` is the only way a keystroke changes anything, and it
+//! is called before any screen is drawn. A screen that mutated state while
+//! painting would need a second `&mut`, and there is only one.
+//!
+//! Rendering is unavailable in three distinct ways, and the difference matters.
+//! `Unbound` means no worker has reported yet, which is the state a window opens
+//! in. `Available` means the render worker reported a bound library. `Unavailable`
+//! carries the reason and is the only one of the three that shows the startup
+//! panel, because showing "the library is missing" before anything has looked for
+//! it would be a claim this code cannot support.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::Receiver;
+
+use eframe::egui;
+use libellus_core::ai::{AiRefusal, LexiconBackend, PageText};
+use libellus_core::annot::{self, Annotation, AnnotationId, CommentRecord, InkStroke, Rgb};
+use libellus_core::background::{BackgroundFill, BackgroundSpec};
+use libellus_core::compress::{CompressPreset, CompressSpec};
+use libellus_core::crop::CropRequest;
+use libellus_core::format::suggest_range_name;
+use libellus_core::geom::{PageTransform, PdfPoint, PdfRect, Rotation};
+use libellus_core::message::{Command, Event, RenderUnavailableReason};
+use libellus_core::ops;
+use libellus_core::preflight::{self, PreflightOptions};
+use libellus_core::print::{Marks, NUp, Orientation, PrintJob, SheetSize};
+use libellus_core::overlay::{
+    self, BatesCounter, BatesSpec, HeaderFooterSpec, ImageStamp, NumberSpec, OverlaySpec,
+    PageSelection, Placement, StampKind, TextStamp, WatermarkContent, WatermarkJobSpec,
+};
+use libellus_core::pdf::atomic::CollisionPolicy;
+use libellus_core::pdf::metadata::InfoRead;
+use libellus_core::pdf::save::Materialisation;
+use libellus_core::pdf::sanitise::SanitiseSpec;
+use libellus_core::pdf::xobject::{InputImage, JpegImage};
+use libellus_core::pdf::PdfCtx;
+use libellus_core::plan::{
+    identity, next_uid, AnnotFootprint, DocumentModel, MetadataDraft, PageEntry, Uid,
+};
+use libellus_core::sign::QuickSign;
+use libellus_core::source::{SourceKey, SourceRef};
+use libellus_core::{
+    export::job::{ExportFormat, ExportPage, ExportSpec},
+    split::parse_ranges, CancelToken, CoreError, ErrorCode, JobKind, SaveMode, SourceStore,
+};
+
+use crate::format;
+use crate::input::commands::{self, Availability, CommandContext, CommandId};
+use crate::state::prefs::Settings;
+use crate::state::ui::{
+    AssistantOperation, DocumentToolsSection, FindHit, MarkCapture, MarkKind, Modal, Mode,
+    OverlayKind, ToolKind, UiState,
+};
+use crate::ui::dialogs::crop;
+use crate::ui::tabs::{StagedMarks, Tab, TabId, Tabs};
+
+pub mod prefs;
+pub mod ui;
+
+/// Whether a renderer is behind this window.
+#[derive(Debug, Clone, PartialEq)]
+pub enum RenderStatus {
+    /// No worker has reported anything yet. This is where a window starts, and
+    /// where it stays in a build with no render thread.
+    Unbound,
+    Available,
+    Unavailable(RenderUnavailableReason),
+}
+
+/// What the shell is showing.
+///
+/// `StartupError` carries an owned reason rather than a borrow so the routing
+/// function can be called while the caller holds `&mut AppState`. The clone happens
+/// at most once a frame and only while the panel is up; a `Vec<PathBuf>` of four
+/// entries is not worth a borrow-checker workaround at every call site.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Screen {
+    StartupError(RenderUnavailableReason),
+    Home,
+    Workspace,
+}
+
+/// What Escape did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EscapeOutcome {
+    /// Nothing was open or selected, so Escape is free for a widget to use.
+    Nothing,
+    /// A layer was dismissed; focus goes here when there is somewhere to put it.
+    Consumed(Option<egui::Id>),
+}
+
+/// What running a command did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CommandOutcome {
+    Ran,
+    /// Refused, with the reason the palette would show.
+    Unavailable(Availability),
+    /// The window should close.
+    Quit,
+    /// Enabled, but there was nothing for it to act on. A command that returns
+    /// this while its predicate says it is available is a bug, and a test below
+    /// says so.
+    NothingToDo,
+}
+
+/// The one job the shell is showing. Jobs are serial in this build: a second
+/// Save while the first is writing would put two writers on one store.
+#[derive(Debug, Clone)]
+pub struct RunningJob {
+    pub id: libellus_core::JobId,
+    pub cancel: CancelToken,
+    /// `None` for a job that starts outside a tab, such as a merge from Home.
+    pub tab: Option<TabId>,
+    pub write_back: bool,
+}
+
+/// Writer instructions staged by the document-tools dialog.
+///
+/// None of these changes the page plan, so none belongs in `DocumentModel` or
+/// in an undo snapshot. They travel with the next write through
+/// `Materialisation`, exactly like crops and baked marks, and are cleared only
+/// after a write-back succeeds: a failed write must leave them ready for the
+/// next attempt.
+#[derive(Debug, Clone, Default)]
+pub struct PendingDocumentEdits {
+    pub layer_changes: Vec<libellus_core::layers::LayerChange>,
+    pub layer_pages: Option<PageSelection>,
+    pub bookmarks: Vec<libellus_core::BookmarkEdit>,
+    pub links: Vec<libellus_core::LinkSpec>,
+    pub field_adds: Vec<libellus_core::form::FieldSpec>,
+    pub field_fills: Vec<libellus_core::form::FieldFill>,
+    pub redactions: Vec<libellus_core::RedactionSpec>,
+    pub image_redactions: Vec<libellus_core::ImageRedactionSpec>,
+    pub signatures: Vec<libellus_core::SignatureSpec>,
+}
+
+/// Ink width in page points. It is fixed because the Markup dialog offers no
+/// width field; a hidden preference would be a second source for the same fact.
+const INK_STROKE_WIDTH: f64 = 2.0;
+
+#[derive(Debug, Clone)]
+enum MarkGeometry {
+    Rect(PdfRect),
+    Ink(Vec<PdfPoint>),
+}
+
+#[derive(Debug, Clone)]
+struct MarkTarget {
+    page: u32,
+    uid: Uid,
+    geometry: MarkGeometry,
+}
+
+#[derive(Debug)]
+pub struct AppState {
+    pub prefs: Settings,
+    pub ui: UiState,
+    pub tabs: Tabs,
+    pub render: RenderStatus,
+    /// Pinned source bytes for the open tabs. The render thread pins over the
+    /// same root; two opens of one path agree on the key.
+    pub sources: SourceStore,
+    /// Commands the UI has decided on but has not handed to a worker yet.
+    /// `app.rs` is the only drainer, which keeps channel ownership in one place.
+    outbox: Vec<Command>,
+    /// The path whose `Opened` reply is still expected. The event carries the
+    /// path too, so a late reply can be checked rather than trusted.
+    pending_open: Option<PathBuf>,
+    /// Crops staged in the dialog. They travel with the next save, so a crop
+    /// and a page operation are one atomic write rather than two.
+    pending_crops: BTreeMap<u32, CropRequest>,
+    /// Writer instructions staged by the document-tools dialog. Kept beside
+    /// crops for the same reason: staging is not writing.
+    pending_edits: PendingDocumentEdits,
+    /// Scratch PNGs owned by a queued job. A platform input lives here from the
+    /// moment it is captured until the job that read it reports `JobDone`, so a
+    /// failed or cancelled job still deletes its own temporary file.
+    scratch_pngs: BTreeMap<libellus_core::JobId, PathBuf>,
+    pub job: Option<RunningJob>,
+    /// The stop handle for the find pass in flight. Cancelling it at the app
+    /// boundary is what lets the render thread drop an old query at the next
+    /// page boundary instead of finishing every keystroke in the queue.
+    search_cancel: Option<CancelToken>,
+    /// Per-source passes still expected for the current generation. A document
+    /// can mix sources, so one query fans out to several `Command::Search`s.
+    search_pending: usize,
+    /// The compare job's id. `RunningJob` records the slot but not what it is
+    /// for, and a worker failure has no `ComparePrepared` to name the dialog —
+    /// without this the failure would land only in the status bar behind it.
+    compare_job: Option<libellus_core::JobId>,
+}
+
+impl AppState {
+    pub fn new(prefs: Settings) -> Self {
+        let ui = UiState::new(&prefs);
+        Self {
+            prefs,
+            ui,
+            tabs: Tabs::new(),
+            render: RenderStatus::Unbound,
+            sources: SourceStore::new(format::source_cache_dir()),
+            outbox: Vec::new(),
+            pending_open: None,
+            pending_crops: BTreeMap::new(),
+            pending_edits: PendingDocumentEdits::default(),
+            scratch_pngs: BTreeMap::new(),
+            job: None,
+            search_cancel: None,
+            search_pending: 0,
+            compare_job: None,
+        }
+    }
+
+    /// Queues one worker command for `app.rs` to send this frame.
+    pub fn queue(&mut self, command: Command) {
+        self.outbox.push(command);
+    }
+
+    /// Takes every queued command, in the order the user asked for them.
+    pub fn take_commands(&mut self) -> Vec<Command> {
+        std::mem::take(&mut self.outbox)
+    }
+
+    /// Validates a typed path and queues the open.
+    ///
+    /// The check here is only about the path: whether the bytes are a readable
+    /// PDF is the worker's question, and its answer arrives as `OpenFailed` with
+    /// the error code and the sentence to show.
+    pub fn queue_open(&mut self, path: &Path) -> Result<(), String> {
+        if path.as_os_str().is_empty() {
+            return Err("Type the full path to a PDF, or choose a recent file.".to_string());
+        }
+        if !path.exists() {
+            return Err(format!("No file exists at {}.", path.display()));
+        }
+        if !path.is_file() {
+            return Err(format!("{} is a folder, not a PDF.", path.display()));
+        }
+        self.pending_open = Some(path.to_path_buf());
+        self.ui.open_notice = None;
+        self.queue(Command::Open {
+            path: path.to_path_buf(),
+            password: None,
+        });
+        Ok(())
+    }
+
+    /// Stages a crop for the next save. The write path validates the rectangle
+    /// against the output page, so this side only records the request.
+    pub fn stage_crop(&mut self, pages: &[u32], request: CropRequest) {
+        for index in pages {
+            self.pending_crops.insert(*index, request);
+        }
+    }
+
+    pub fn clear_crop(&mut self) {
+        self.pending_crops.clear();
+    }
+
+    /// Opens the find bar and starts the first pass.
+    ///
+    /// Opening a bar with an empty query is a valid state: it shows the input
+    /// and the next action, and queues nothing until the user types.
+    pub fn open_find(&mut self, focus: Option<egui::Id>) {
+        if !self.ui.find.open {
+            self.ui.find.open = true;
+            self.ui.find.return_focus = focus;
+            self.ui.find.focus_pending = true;
+        }
+        self.queue_search();
+    }
+
+    /// Closes the find bar, stops its pass and returns focus to its invoker.
+    pub fn close_find(&mut self) -> Option<egui::Id> {
+        self.ui.find.open = false;
+        self.drop_find_results();
+        self.ui.find.return_focus.take()
+    }
+
+    /// Cancels the current pass and invalidates every reply still in flight.
+    fn drop_find_results(&mut self) {
+        if let Some(token) = self.search_cancel.take() {
+            token.cancel();
+        }
+        self.ui.find.generation = self.ui.find.generation.wrapping_add(1);
+        self.search_pending = 0;
+        self.ui.find.hits.clear();
+        self.ui.find.current = 0;
+        self.ui.find.scanning = false;
+        self.ui.find.status.clear();
+    }
+
+    /// Queues one search command per source in the active plan.
+    ///
+    /// `Command::Search` addresses one pinned source, because text extraction
+    /// goes through one pdfium document at a time. Grouping here means a plan
+    /// that joins three files still gets one ordered result list: results are
+    /// appended as pages arrive, and the generation filters stale ones out.
+    pub fn queue_search(&mut self) {
+        self.drop_find_results();
+        if !self.ui.find.open {
+            return;
+        }
+        let text = self.ui.find.query.trim().to_string();
+        if text.is_empty() {
+            return;
+        }
+
+        let mut groups: Vec<(SourceKey, Vec<u32>)> = Vec::new();
+        if let Some(tab) = self.active_tab() {
+            for (index, page) in tab.model().pages.iter().enumerate() {
+                let existing = groups
+                    .iter()
+                    .position(|(key, _)| key == &page.source_key);
+                match existing {
+                    Some(slot) => groups[slot].1.push(index as u32),
+                    None => groups.push((page.source_key.clone(), vec![index as u32])),
+                }
+            }
+        }
+        if groups.is_empty() {
+            self.ui.find.status = "Open a document before searching.".to_string();
+            return;
+        }
+
+        let generation = self.ui.find.generation;
+        let case_sensitive = self.ui.find.case_sensitive;
+        let cancel = CancelToken::new();
+        self.search_cancel = Some(cancel.clone());
+        self.search_pending = groups.len();
+        self.ui.find.scanning = true;
+        self.ui.find.status = format!("Searching for {text}...");
+        for (key, pages) in groups {
+            self.queue(Command::Search {
+                key,
+                pages,
+                query: text.clone(),
+                case_sensitive,
+                generation,
+                cancel: cancel.clone(),
+            });
+        }
+    }
+
+    /// Drops UI state that belongs to the page being viewed right now.
+    ///
+    /// A drag and an inline comment edit carry page or mark identities from the
+    /// active tab. Keeping either across a tab switch would let the next frame
+    /// apply it to a document that has the same serials but different marks.
+    pub fn clear_transient_ui(&mut self) {
+        self.ui.comment_edit_nm = None;
+        self.ui.mark_capture = MarkCapture::default();
+        self.ui.annotate_drawing = false;
+        // Find results name source page indices from the previous tab. Keeping
+        // them would highlight the wrong page after a tab switch, so the bar
+        // starts again on the document that is now active.
+        self.drop_find_results();
+        if self.ui.find.open {
+            self.queue_search();
+        }
+    }
+
+    pub fn activate_tab(&mut self, id: TabId) {
+        self.tabs.activate(id);
+        self.clear_transient_ui();
+    }
+
+    pub fn close_tab(&mut self, id: TabId) {
+        self.tabs.close(id);
+        self.clear_transient_ui();
+        if self.tabs.is_empty() && self.ui.find.open {
+            let _ = self.close_find();
+        }
+    }
+
+    /// How many output pages have a crop waiting for the next save.
+    pub fn staged_crop_count(&self) -> usize {
+        self.pending_crops.len()
+    }
+
+    /// Prepares the Save dialog.
+    ///
+    /// Save with no origin behaves as Save a copy, which is the honest answer
+    /// for a document built by a tool: there is no file this save could write
+    /// back to. A copy seed gets a `_copy` name so the first Enter cannot
+    /// overwrite the original.
+    pub fn open_save(&mut self, copy: bool, focus: Option<egui::Id>) {
+        let Some(tab) = self.active_tab() else {
+            return;
+        };
+        let is_copy = copy || tab.origin().is_none();
+        let destination = match tab.origin() {
+            Some(origin) if is_copy => copy_destination(origin),
+            Some(origin) => origin.to_path_buf(),
+            None => {
+                let directory = self
+                    .prefs
+                    .last_save_dir
+                    .clone()
+                    .or_else(|| self.prefs.last_open_dir.clone())
+                    .unwrap_or_default();
+                directory.join(format!("{}.pdf", tab.model().display_title()))
+            }
+        };
+        self.ui.save_path = destination.to_string_lossy().into_owned();
+        self.ui.save_copy = is_copy;
+        self.ui.save_policy = if is_copy {
+            CollisionPolicy::KeepBoth
+        } else {
+            CollisionPolicy::Replace
+        };
+        self.ui.save_notice = None;
+        self.ui.open_modal(Modal::Save, focus);
+    }
+
+    /// Prepares the Crop dialog with an empty margin form.
+    ///
+    /// No values are seeded from `PageBox`: it carries a size, not the media
+    /// box's origin, and a guessed origin would crop the wrong rectangle. The
+    /// margins are resolved against the real page in `CropRequest::resolve`.
+    pub fn open_crop(&mut self, focus: Option<egui::Id>) {
+        self.ui.crop_pages.clear();
+        self.ui.crop_left.clear();
+        self.ui.crop_top.clear();
+        self.ui.crop_right.clear();
+        self.ui.crop_bottom.clear();
+        self.ui.crop_reset = false;
+        self.ui.crop_notice = None;
+        self.ui.open_modal(Modal::Crop, focus);
+    }
+
+    /// Prepares the Markup dialog with the selected output pages, or page 1.
+    ///
+    /// The page field is 1-based like the Crop dialog. Leaving it blank in the
+    /// form is a validation error, not "every page": a mark added to a hundred
+    /// pages by one Enter is not a mistake a user can easily undo.
+    pub fn open_annotate(&mut self, focus: Option<egui::Id>) {
+        let pages = self
+            .active_tab()
+            .map(|tab| {
+                tab.selected_uids()
+                    .iter()
+                    .filter_map(|uid| tab.model().index_of(*uid))
+                    .map(|index| (index + 1).to_string())
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        self.ui.annotate_pages = if pages.is_empty() {
+            "1".to_string()
+        } else {
+            pages.join(",")
+        };
+        self.ui.annotate_notice = None;
+        self.ui.open_modal(Modal::Annotate, focus);
+    }
+
+    /// Prepares the one overlay dialog.
+    ///
+    /// A page selection seeds the page field; an empty selection means every
+    /// page, which is the ordinary answer for a watermark and the one a reader
+    /// expects for a header or footer. The rest of the form is kept between
+    /// openings so a correction does not start from blank fields.
+    pub fn open_overlay(&mut self, focus: Option<egui::Id>) {
+        let pages = self
+            .active_tab()
+            .map(|tab| {
+                tab.selected_uids()
+                    .iter()
+                    .filter_map(|uid| tab.model().index_of(*uid))
+                    .map(|index| (index + 1).to_string())
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        self.ui.overlay.pages = pages.join(",");
+        self.ui.overlay.notice = None;
+        self.ui.open_modal(Modal::Overlay, focus);
+    }
+
+    fn tool_default_dir(&self) -> PathBuf {
+        self.prefs
+            .last_save_dir
+            .clone()
+            .or_else(|| self.prefs.last_open_dir.clone())
+            .or_else(|| {
+                self.active_tab()
+                    .and_then(|tab| tab.origin())
+                    .and_then(|path| path.parent())
+                    .map(Path::to_path_buf)
+            })
+            .unwrap_or_default()
+    }
+
+    fn output_stem(&self) -> String {
+        let raw = self
+            .active_tab()
+            .map(|tab| tab.model().display_title())
+            .unwrap_or_else(|| "document".to_string());
+        raw.chars()
+            .map(|character| {
+                if character.is_ascii_alphanumeric() || character == '-' || character == '_' {
+                    character
+                } else {
+                    '_'
+                }
+            })
+            .collect()
+    }
+
+    fn tool_output_path(&self, suffix: &str) -> PathBuf {
+        self.tool_default_dir()
+            .join(format!("{}_{suffix}.pdf", self.output_stem()))
+    }
+
+    fn validate_output_path(path: &Path, label: &str) -> Result<(), String> {
+        if path.as_os_str().is_empty() {
+            return Err(format!("Type the {label} path."));
+        }
+        if path.is_dir() {
+            return Err(format!("{} is a folder, not a PDF path.", path.display()));
+        }
+        let Some(parent) = path.parent() else {
+            return Err("Choose a destination inside an existing folder.".to_string());
+        };
+        if !parent.as_os_str().is_empty() && !parent.is_dir() {
+            return Err(format!("The folder {} does not exist.", parent.display()));
+        }
+        Ok(())
+    }
+
+    /// One DPI shared by the file, capture, clipboard and scanner routes.
+    ///
+    /// The range comes from core, so a form cannot accept a DPI the writer
+    /// would refuse later. The same sentence is used by every route because the
+    /// answer to a bad number does not depend on where the pixels came from.
+    fn parse_dpi(text: &str) -> Result<u16, String> {
+        let message = format!(
+            "DPI must be a whole number between {} and {}.",
+            libellus_core::limits::EXPORT_DPI_MIN,
+            libellus_core::limits::EXPORT_DPI_MAX
+        );
+        let dpi = text.trim().parse::<u16>().map_err(|_| message.clone())?;
+        if !(libellus_core::limits::EXPORT_DPI_MIN..=libellus_core::limits::EXPORT_DPI_MAX)
+            .contains(&dpi)
+        {
+            return Err(message);
+        }
+        Ok(dpi)
+    }
+
+    /// Opens the Tools dialog at `kind`.
+    ///
+    /// Merge can start from Home. The other tools seed their destination from
+    /// the active tab; if no tab is open the path fields stay empty and the Run
+    /// button says why they cannot proceed.
+    pub fn open_tools(&mut self, kind: ToolKind, focus: Option<egui::Id>) {
+        let merge_output = if self.ui.tools.merge_output.is_empty() {
+            Some(self.tool_output_path("merged").to_string_lossy().into_owned())
+        } else {
+            None
+        };
+        let split_dir = if self.ui.tools.split_dir.is_empty() {
+            Some(self.tool_default_dir().to_string_lossy().into_owned())
+        } else {
+            None
+        };
+        let compress_output = if self.ui.tools.compress_output.is_empty() {
+            Some(
+                self.tool_output_path("compressed")
+                    .to_string_lossy()
+                    .into_owned(),
+            )
+        } else {
+            None
+        };
+
+        let mut metadata_values: Option<([String; 5], String)> = None;
+        let mut metadata_output = None;
+        let mut sanitise_output = None;
+        if matches!(kind, ToolKind::Metadata | ToolKind::Sanitise) {
+            let source = self
+                .active_tab()
+                .and_then(|tab| tab.source_info().cloned())
+                .unwrap_or_default();
+            let draft = self
+                .active_tab()
+                .map(|tab| tab.model().metadata.clone())
+                .unwrap_or_default();
+            let keyword_text = if source.keywords.is_empty() {
+                draft.keywords_joined()
+            } else {
+                source.keywords.join(", ")
+            };
+            let values = [
+                source.title.clone().or_else(|| draft.title.clone()).unwrap_or_default(),
+                source.author.clone().or_else(|| draft.author.clone()).unwrap_or_default(),
+                source.subject.clone().or_else(|| draft.subject.clone()).unwrap_or_default(),
+                keyword_text,
+                source.creator.clone().or_else(|| draft.creator.clone()).unwrap_or_default(),
+            ];
+            metadata_values = Some((values, source.producer.unwrap_or_default()));
+            if self.ui.tools.metadata_output.is_empty() {
+                metadata_output = Some(
+                    self.tool_output_path("metadata")
+                        .to_string_lossy()
+                        .into_owned(),
+                );
+            }
+            if self.ui.tools.sanitise_output.is_empty() {
+                sanitise_output = Some(
+                    self.tool_output_path("sanitised")
+                        .to_string_lossy()
+                        .into_owned(),
+                );
+            }
+        }
+
+        let tools = &mut self.ui.tools;
+        tools.kind = kind;
+        tools.notice = None;
+        if let Some(path) = merge_output {
+            tools.merge_output = path;
+        }
+        if let Some(path) = split_dir {
+            tools.split_dir = path;
+        }
+        if let Some(path) = compress_output {
+            tools.compress_output = path;
+        }
+        if let Some((values, producer)) = metadata_values {
+            tools.metadata_original = values.clone();
+            tools.metadata_value = values;
+            tools.metadata_producer = producer;
+        }
+        if let Some(path) = metadata_output {
+            tools.metadata_output = path;
+        }
+        if let Some(path) = sanitise_output {
+            tools.sanitise_output = path;
+        }
+        self.ui.open_modal(Modal::Tools, focus);
+    }
+
+    /// Prepares the image import dialog. The output name is seeded once so an
+    /// Enter on a fresh form does not target the source PDF.
+    pub fn open_import(&mut self, focus: Option<egui::Id>) {
+        if self.ui.import.output.is_empty() {
+            self.ui.import.output = self
+                .tool_default_dir()
+                .join(format!("{}_from-image.pdf", self.output_stem()))
+                .to_string_lossy()
+                .into_owned();
+        }
+        self.ui.import.notice = None;
+        self.ui.open_modal(Modal::Import, focus);
+    }
+
+    /// Queues one saved image through `images_to_pdf`.
+    ///
+    /// The dialog decodes nothing: reading PNG bytes, choosing the codec and
+    /// building the page all belong to the core entry point screenshot and
+    /// scanner import use.
+    pub fn queue_image_import(&mut self) -> Result<(), String> {
+        if self.job.is_some() {
+            return Err("A job is already running. Wait for it to finish.".to_string());
+        }
+        let input = PathBuf::from(self.ui.import.input.trim());
+        if input.as_os_str().is_empty() {
+            return Err("Type the path to a saved PNG image.".to_string());
+        }
+        if !input.is_file() {
+            return Err(format!("{} is not a file that can be imported.", input.display()));
+        }
+        let output = PathBuf::from(self.ui.import.output.trim());
+        Self::validate_output_path(&output, "output")?;
+        let dpi = Self::parse_dpi(&self.ui.import.dpi)?;
+        let policy = if self.ui.import.keep_both {
+            CollisionPolicy::KeepBoth
+        } else {
+            CollisionPolicy::Replace
+        };
+        self.queue_tool_job(
+            None,
+            JobKind::ImagesToPdf {
+                input,
+                output,
+                dpi,
+                policy,
+                cache_root: format::source_cache_dir(),
+            },
+        )
+    }
+
+    /// Opens the capture dialog with a fresh output name.
+    ///
+    /// A capture is a new document, so it never writes back to an open tab. The
+    /// output starts empty: a name guessed from the active document could be
+    /// mistaken for a page being added to that document.
+    pub fn open_capture(&mut self, focus: Option<egui::Id>) {
+        self.ui.capture.notice = None;
+        self.ui.open_modal(Modal::Capture, focus);
+    }
+
+    /// Captures the screen to a scratch PNG and queues it through `ImagesToPdf`.
+    ///
+    /// The OS utility runs here, before a job exists: a capture that cannot be
+    /// made must leave no empty job slot behind. Once the PNG exists, the job
+    /// owns it and `JobDone` deletes it.
+    pub fn queue_capture(&mut self) -> Result<(), String> {
+        if self.job.is_some() {
+            return Err("A job is already running. Wait for it to finish.".to_string());
+        }
+        let output = PathBuf::from(self.ui.capture.output.trim());
+        Self::validate_output_path(&output, "output")?;
+        let dpi = Self::parse_dpi(&self.ui.capture.dpi)?;
+        let scratch = libellus_core::scratch_png("capture");
+        libellus_core::capture_to_png(&scratch).map_err(|error| error.user_message())?;
+        self.queue_platform_image(scratch, output, dpi, CollisionPolicy::KeepBoth)?;
+        self.ui.capture.notice = None;
+        Ok(())
+    }
+
+    /// Copies an image from the clipboard to a scratch PNG and queues it.
+    ///
+    /// Uses the import dialog's output and DPI so the two image routes do not
+    /// keep separate copies of the same settings. An empty clipboard is a form
+    /// error with the reason from core, not an empty document.
+    pub fn queue_clipboard_import(&mut self) -> Result<(), String> {
+        if self.job.is_some() {
+            return Err("A job is already running. Wait for it to finish.".to_string());
+        }
+        let output = PathBuf::from(self.ui.import.output.trim());
+        Self::validate_output_path(&output, "output")?;
+        let dpi = Self::parse_dpi(&self.ui.import.dpi)?;
+        let scratch = libellus_core::scratch_png("clipboard");
+        libellus_core::clipboard_image_to_png(&scratch).map_err(|error| error.user_message())?;
+        let policy = if self.ui.import.keep_both {
+            CollisionPolicy::KeepBoth
+        } else {
+            CollisionPolicy::Replace
+        };
+        self.queue_platform_image(scratch, output, dpi, policy)?;
+        self.ui.import.notice = None;
+        Ok(())
+    }
+
+    /// Opens the scanner dialog and refreshes its device list.
+    pub fn open_scan(&mut self, focus: Option<egui::Id>) {
+        self.ui.scan.output = if self.ui.scan.output.trim().is_empty() {
+            self.tool_output_path("scan").to_string_lossy().into_owned()
+        } else {
+            self.ui.scan.output.clone()
+        };
+        self.refresh_scanners();
+        self.ui.open_modal(Modal::Scan, focus);
+    }
+
+    /// Asks core for the platform's scanner list.
+    ///
+    /// A refusal is shown in the dialog with its own sentence. The previous
+    /// list stays visible so the user can see what the last successful refresh
+    /// found, rather than an empty picker that claims the machine has none.
+    pub fn refresh_scanners(&mut self) {
+        match libellus_core::list_scanners() {
+            Ok(devices) => {
+                if self.ui.scan.device.trim().is_empty() {
+                    // The first device is a visible selection in the combo box,
+                    // not a hidden default the user could mistake for a choice.
+                    if let Some(device) = devices.first() {
+                        self.ui.scan.device = device.id.clone();
+                    }
+                }
+                self.ui.scan.devices = devices;
+                self.ui.scan.notice = None;
+            }
+            Err(error) => {
+                self.ui.scan.notice = Some(error.user_message());
+            }
+        }
+    }
+
+    /// Scans one page to a scratch PNG and queues it through `ImagesToPdf`.
+    pub fn queue_scan(&mut self) -> Result<(), String> {
+        if self.job.is_some() {
+            return Err("A job is already running. Wait for it to finish.".to_string());
+        }
+        let device = self.ui.scan.device.trim();
+        if device.is_empty() {
+            return Err("Choose a scanner from the list, or refresh the list.".to_string());
+        }
+        let output = PathBuf::from(self.ui.scan.output.trim());
+        Self::validate_output_path(&output, "output")?;
+        let dpi = Self::parse_dpi(&self.ui.scan.dpi)?;
+        let scratch = libellus_core::scratch_png("scan");
+        libellus_core::scan_page_png(device, dpi, &scratch)
+            .map_err(|error| error.user_message())?;
+        let policy = if self.ui.scan.keep_both {
+            CollisionPolicy::KeepBoth
+        } else {
+            CollisionPolicy::Replace
+        };
+        self.queue_platform_image(scratch, output, dpi, policy)?;
+        self.ui.scan.notice = None;
+        Ok(())
+    }
+
+    /// Queues one scratch PNG through the one images-to-PDF job.
+    ///
+    /// `queue_tool_job` owns job allocation; this records the PNG beside the
+    /// job id it just allocated so cleanup has one owner. A file the user chose
+    /// is never recorded here and is never deleted by the app.
+    fn queue_platform_image(
+        &mut self,
+        scratch: PathBuf,
+        output: PathBuf,
+        dpi: u16,
+        policy: CollisionPolicy,
+    ) -> Result<(), String> {
+        self.queue_tool_job(
+            None,
+            JobKind::ImagesToPdf {
+                input: scratch.clone(),
+                output,
+                dpi,
+                policy,
+                cache_root: format::source_cache_dir(),
+            },
+        )?;
+        if let Some(job) = self.job.as_ref() {
+            self.scratch_pngs.insert(job.id, scratch);
+        }
+        Ok(())
+    }
+
+    /// Prepares the export dialog at `format`.
+    ///
+    /// A page selection seeds the range; an empty selection means every page.
+    /// The output keeps a path the user typed unless it still names the format
+    /// the dialog was opened with before.
+    pub fn open_export(&mut self, format: ExportFormat, focus: Option<egui::Id>) {
+        let pages = self
+            .active_tab()
+            .map(|tab| {
+                tab.selected_uids()
+                    .iter()
+                    .filter_map(|uid| tab.model().index_of(*uid))
+                    .map(|index| (index + 1).to_string())
+                    .collect::<Vec<_>>()
+                    .join(",")
+            })
+            .unwrap_or_default();
+        let previous = ExportFormat::parse(&self.ui.export.format).map(|format| format.extension());
+        let next = format.extension();
+        let replace_output = self.ui.export.output.is_empty()
+            || previous
+                .map(|old| self.ui.export.output.ends_with(&format!(".{old}")))
+                .unwrap_or(false);
+        let destination = if replace_output {
+            Some(self.export_destination(format))
+        } else {
+            None
+        };
+        let form = &mut self.ui.export;
+        form.format = next.to_string();
+        form.pages = pages;
+        form.notice = None;
+        if let Some(path) = destination {
+            form.output = path;
+        }
+        self.ui.open_modal(Modal::Export, focus);
+    }
+
+    /// Prepares the Print dialog with the current selection and a copy name.
+    ///
+    /// Print always writes a new file: imposing replaces the page tree, so a
+    /// write-back would silently turn the user's editable document into sheets.
+    pub fn open_print(&mut self, focus: Option<egui::Id>) {
+        let pages = self
+            .active_tab()
+            .map(|tab| {
+                tab.selected_uids()
+                    .iter()
+                    .filter_map(|uid| tab.model().index_of(*uid))
+                    .map(|index| (index + 1).to_string())
+                    .collect::<Vec<_>>()
+                    .join(",")
+            })
+            .unwrap_or_default();
+        if self.ui.print.pages.trim().is_empty() {
+            self.ui.print.pages = pages;
+        }
+        if self.ui.print.output.trim().is_empty() {
+            self.ui.print.output = self.tool_output_path("print").to_string_lossy().into_owned();
+        }
+        self.ui.print.notice = None;
+        self.ui.open_modal(Modal::Print, focus);
+    }
+
+    /// Prepares the read-only preflight dialog.
+    pub fn open_preflight(&mut self, focus: Option<egui::Id>) {
+        self.ui.preflight.notice = None;
+        self.ui.open_modal(Modal::Preflight, focus);
+    }
+
+    /// Prepares the two-file Compare dialog.
+    pub fn open_compare(&mut self, focus: Option<egui::Id>) {
+        if self.ui.compare.first.trim().is_empty() {
+            if let Some(origin) = self.active_tab().and_then(|tab| tab.origin()) {
+                self.ui.compare.first = origin.to_string_lossy().into_owned();
+            }
+        }
+        self.ui.compare.notice = None;
+        self.ui.open_modal(Modal::Compare, focus);
+    }
+
+    /// Queues one comparison on the render worker.
+    ///
+    /// Both paths are checked here so a typo is a form error, not a worker
+    /// failure. The worker reads the bytes and owns pdfium; this method only
+    /// allocates the job identity the result will answer to.
+    pub fn run_compare(&mut self) -> Result<(), String> {
+        if self.job.is_some() {
+            return Err("A job is already running. Wait for it to finish.".to_string());
+        }
+        let first = PathBuf::from(self.ui.compare.first.trim());
+        let second = PathBuf::from(self.ui.compare.second.trim());
+        if first.as_os_str().is_empty() || second.as_os_str().is_empty() {
+            return Err("Choose two PDF files to compare.".to_string());
+        }
+        for path in [&first, &second] {
+            if !path.is_file() {
+                return Err(format!("{} is not a file that can be compared.", path.display()));
+            }
+        }
+
+        let id = libellus_core::JobId::next();
+        let cancel = CancelToken::new();
+        self.job = Some(RunningJob {
+            id,
+            cancel: cancel.clone(),
+            tab: None,
+            write_back: false,
+        });
+        self.ui.compare.notice = None;
+        self.ui.compare.report.clear();
+        self.compare_job = Some(id);
+        self.queue(Command::Compare {
+            id,
+            first,
+            second,
+            cancel,
+        });
+        Ok(())
+    }
+
+    /// Queues one imposed copy through the single write path.
+    ///
+    /// The dialog resolves every core enum before a job exists, so a bad grid or
+    /// page range leaves the document and the job slot untouched.
+    pub fn queue_print(&mut self) -> Result<(), String> {
+        if self.job.is_some() {
+            return Err("A job is already running. Wait for it to finish.".to_string());
+        }
+        let form = self.ui.print.clone();
+        let sheet = SheetSize::parse(&form.sheet)
+            .ok_or_else(|| "Choose A4, Letter or A3.".to_string())?;
+        let orientation = Orientation::parse(&form.orientation)
+            .ok_or_else(|| "Choose portrait or landscape.".to_string())?;
+        let nup = NUp::parse(&form.nup)
+            .ok_or_else(|| "N-up must be columns x rows, from 1x1 to 4x4.".to_string())?;
+        let marks = Marks::parse(&form.marks)
+            .ok_or_else(|| "Choose no marks or crop marks.".to_string())?;
+        let destination = PathBuf::from(form.output.trim());
+        Self::validate_output_path(&destination, "output")?;
+
+        let prepared = {
+            let tab = self
+                .active_tab()
+                .ok_or_else(|| "Open a document first.".to_string())?;
+            let page_count = tab.model().page_count() as u32;
+            let indices = if form.pages.trim().is_empty() {
+                (0..page_count).collect::<Vec<u32>>()
+            } else {
+                crop::parse_pages(&form.pages, page_count)?
+            };
+            if indices.is_empty() {
+                return Err("Choose at least one page to print.".to_string());
+            }
+            let job = PrintJob {
+                sheet,
+                orientation,
+                nup,
+                booklet: form.booklet,
+                marks,
+                pages: PageSelection::Indices(indices.into_iter().collect()),
+            };
+            let mut materialisation = Self::tab_materialisation(tab, &self.pending_crops, &self.pending_edits);
+            materialisation.print = Some(job);
+            (Box::new(tab.model().clone()), Box::new(materialisation), tab.id())
+        };
+        let (model, materialisation, tab_id) = prepared;
+        self.queue_tool_job(
+            Some(tab_id),
+            JobKind::SaveWith {
+                dest: destination,
+                policy: CollisionPolicy::KeepBoth,
+                mode: SaveMode::Copy,
+                model,
+                store: self.sources.clone(),
+                materialisation,
+            },
+        )
+    }
+
+    /// Runs the offset profile over every pinned source in the active plan.
+    ///
+    /// The CLI and this dialog call the same core entry point with the same
+    /// options. The report is assembled here only as lines for the dialog; core
+    /// still owns the checks, the severity and the limitation sentence.
+    pub fn run_preflight(&mut self) -> Result<(), String> {
+        let profile = self.ui.preflight.profile.trim().to_string();
+        let min_dpi = if self.ui.preflight.min_dpi.trim().is_empty() {
+            None
+        } else {
+            Some(
+                self.ui
+                    .preflight
+                    .min_dpi
+                    .trim()
+                    .parse::<u32>()
+                    .map_err(|_| "Minimum DPI must be a whole number.".to_string())?,
+            )
+        };
+        let options = PreflightOptions { min_dpi };
+
+        let mut lines = Vec::new();
+        let mut checked = 0u32;
+        {
+            let tab = self
+                .active_tab()
+                .ok_or_else(|| "Open a document first.".to_string())?;
+            if tab.model().sources.is_empty() {
+                return Err("This document has no source to preflight.".to_string());
+            }
+            for source in &tab.model().sources {
+                let bytes = self
+                    .sources
+                    .read_bytes(&source.key)
+                    .map_err(|error| error.user_message())?;
+                let ctx = PdfCtx::from_bytes(&bytes, None).map_err(|error| error.user_message())?;
+                let report =
+                    preflight::run_with_options(&ctx.doc, &ctx.pages, &profile, &options)
+                        .map_err(|error| error.user_message())?;
+                checked = checked.saturating_add(report.pages_checked);
+                lines.push(format!("{} — {}", source.path.display(), report.profile));
+                for finding in report.findings {
+                    let page = finding
+                        .page
+                        .map(|page| format!("page {}", page + 1))
+                        .unwrap_or_else(|| "document".to_string());
+                    lines.push(format!(
+                        "{}  {}  {}: {}",
+                        page,
+                        finding.severity.as_str(),
+                        finding.check,
+                        finding.message
+                    ));
+                    if let Some(detail) = finding.detail {
+                        lines.push(format!("      {detail}"));
+                    }
+                }
+                for unavailable in report.unavailable {
+                    lines.push(format!(
+                        "unavailable  {}: {}",
+                        unavailable.check, unavailable.reason
+                    ));
+                }
+            }
+        }
+        self.ui.preflight.report = format!(
+            "Profile: {profile}\nPages checked: {checked}\n\n{}",
+            lines.join("\n")
+        );
+        Ok(())
+    }
+
+    /// Opens the local assistant and loads the pack it can see.
+    pub fn open_assistant(&mut self, focus: Option<egui::Id>) {
+        self.ui.assistant.notice = None;
+        if let Err(reason) = self.refresh_assistant_pack() {
+            self.ui.assistant.notice = Some(reason);
+        }
+        self.ui.open_modal(Modal::Assistant, focus);
+    }
+
+    /// Opens the read-only connector and service-client surface.
+    pub fn open_connections(&mut self, focus: Option<egui::Id>) {
+        self.ui.open_modal(Modal::Connections, focus);
+    }
+
+    /// Reloads the pack's language list from disk.
+    ///
+    /// Only the pack manifest supplies targets. A build without a pack says so
+    /// and names the paths it searched rather than showing a guessed list.
+    pub fn refresh_assistant_pack(&mut self) -> Result<(), String> {
+        let pack = self.assistant_pack()?;
+        let mut seen = BTreeSet::new();
+        let languages: Vec<String> = pack
+            .languages()
+            .iter()
+            .map(|pair| pair.target.clone())
+            .filter(|target| seen.insert(target.clone()))
+            .collect();
+        let assistant = &mut self.ui.assistant;
+        assistant.loaded_pack = pack.display_name();
+        assistant.languages = languages.clone();
+        if assistant.target.trim().is_empty() {
+            assistant.target = languages.first().cloned().unwrap_or_default();
+        }
+        Ok(())
+    }
+
+    /// Resolves the typed pack directory, or the default roots when blank.
+    fn assistant_pack(&self) -> Result<libellus_core::ModelPack, String> {
+        let typed = self.ui.assistant.pack_dir.trim();
+        let roots = if typed.is_empty() {
+            libellus_core::ai::pack::default_roots()
+        } else {
+            vec![PathBuf::from(typed)]
+        };
+        libellus_core::ai::pack::discover(&roots).map_err(Self::assistant_error)
+    }
+
+    /// Turns a core refusal into a message with the one action that fixes it.
+    fn assistant_error(error: AiRefusal) -> String {
+        let message = error.message();
+        match error {
+            AiRefusal::ModelMissing { .. } => {
+                format!("{message} Import a pack directory, then type its path above.")
+            }
+            AiRefusal::NoText => format!(
+                "{message} Choose Select text, wait for the pages to finish, then reopen the assistant."
+            ),
+            AiRefusal::BackendNotLinked { .. } => {
+                format!("{message} Use a pack that names a lexicon file.")
+            }
+            _ => message,
+        }
+    }
+
+    /// Extracted text in output page order, cited by output page number.
+    fn assistant_pages(&self) -> Result<Vec<PageText>, String> {
+        let tab = self
+            .active_tab()
+            .ok_or_else(|| "Open a document first.".to_string())?;
+        let mut pages = Vec::with_capacity(tab.model().pages.len());
+        for (index, entry) in tab.model().pages.iter().enumerate() {
+            let text = tab
+                .text(entry.source_index)
+                .iter()
+                .map(|line| line.text.as_str())
+                .collect::<Vec<_>>()
+                .join("\n");
+            pages.push(PageText {
+                page: index as u32 + 1,
+                text,
+            });
+        }
+        Ok(pages)
+    }
+
+    /// Runs one local assistant operation and returns its report as text.
+    ///
+    /// The dialog never calls a service. Every report names the pack, the
+    /// limitation and the pages it used, so an extractive answer is not
+    /// mistaken for a generated one.
+    pub fn run_assistant(&mut self) -> Result<String, String> {
+        let form = self.ui.assistant.clone();
+        let pack = self.assistant_pack()?;
+        let pages = self.assistant_pages()?;
+        let cited = |pages: &[u32]| {
+            pages
+                .iter()
+                .map(u32::to_string)
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+
+        match form.operation {
+            AssistantOperation::Summary => {
+                let limit = form
+                    .summary_limit
+                    .trim()
+                    .parse::<usize>()
+                    .map_err(|_| "Summary length must be a whole number.".to_string())?;
+                if limit == 0 {
+                    return Err("Summary length must be at least one sentence.".to_string());
+                }
+                let report = libellus_core::summarize_document(&pack, &pages, limit)
+                    .map_err(Self::assistant_error)?;
+                Ok(format!(
+                    "Pack: {}\nMethod: {}\nCited pages: {}\n\n{}\n{}",
+                    report.pack,
+                    report.method,
+                    cited(&report.citations),
+                    report.cited_text(),
+                    report.limitation
+                ))
+            }
+            AssistantOperation::Ask => {
+                let question = form.question.trim();
+                if question.is_empty() {
+                    return Err("Type a question about the open document.".to_string());
+                }
+                let report = libellus_core::ask_document(&pack, &pages, question)
+                    .map_err(Self::assistant_error)?;
+                Ok(format!(
+                    "Pack: {}\nQuestion: {}\nCited pages: {}\n\n{}\n{}",
+                    report.pack,
+                    report.question,
+                    cited(&report.citations),
+                    report.answer,
+                    report.limitation
+                ))
+            }
+            AssistantOperation::Translate => {
+                let target = form.target.trim();
+                if target.is_empty() {
+                    return Err("Load a pack, then choose one of its target languages.".to_string());
+                }
+                let backend = LexiconBackend::from_pack(&pack).map_err(Self::assistant_error)?;
+                let report = libellus_core::translate_document(&pack, target, &pages, &backend)
+                    .map_err(Self::assistant_error)?;
+                Ok(format!(
+                    "Pack: {}\nPair: {}\nCited pages: {}\n\n{}\n{}",
+                    report.pack,
+                    report.pair,
+                    cited(&report.citations),
+                    report.cited_text(),
+                    report.limitation
+                ))
+            }
+        }
+    }
+
+    /// Opens document tools and reads the inventory for the current section.
+    pub fn open_document_tools(&mut self, focus: Option<egui::Id>) {
+        self.ui.document_tools.notice = None;
+        let _ = self.refresh_document_tools();
+        self.ui.open_modal(Modal::DocumentTools, focus);
+    }
+
+    /// Reads layers, bookmarks or fields from the first pinned source.
+    ///
+    /// The written document is a graft of every source in the plan, so a
+    /// multi-source plan cannot be inspected by opening one source. The dialog
+    /// states that limit; staged edits still name **output** pages and the
+    /// write path applies them to the grafted document. Nothing here binds a
+    /// renderer: every check reads the page tree and dictionaries through core.
+    pub fn refresh_document_tools(&mut self) -> Result<(), String> {
+        let section = self.ui.document_tools.section;
+        let Some(tab) = self.active_tab() else {
+            self.ui.document_tools.inventory = "Open a document first.".to_string();
+            return Err("Open a document first.".to_string());
+        };
+        let Some(source) = tab.model().sources.first() else {
+            self.ui.document_tools.inventory = "This document has no source to inspect.".to_string();
+            return Err("This document has no source to inspect.".to_string());
+        };
+        let mixed = tab.model().sources.len() > 1;
+        let bytes = self
+            .sources
+            .read_bytes(&source.key)
+            .map_err(|error| error.user_message())?;
+        let ctx = PdfCtx::from_bytes(&bytes, None).map_err(|error| error.user_message())?;
+
+        let mut lines = vec![format!("Source: {}", source.path.display())];
+        if mixed {
+            lines.push(
+                "This document mixes sources. This inventory names the first source only; staged edits use output page numbers."
+                    .to_string(),
+            );
+        }
+        match section {
+            DocumentToolsSection::Layers => {
+                let layers = libellus_core::layers::list(&ctx.doc);
+                if layers.is_empty() {
+                    lines.push("No optional-content groups were found.".to_string());
+                }
+                for layer in layers {
+                    lines.push(format!(
+                        "{} — {}",
+                        layer.name,
+                        if layer.visible { "visible" } else { "hidden" }
+                    ));
+                }
+                lines.push("Type one exact name above, then choose Show or Hide.".to_string());
+            }
+            DocumentToolsSection::Bookmarks => {
+                let tree = libellus_core::pdf::outline::read(&ctx.doc, &ctx.pages);
+                if tree.is_empty() {
+                    lines.push("No bookmarks were found.".to_string());
+                }
+                flatten_outline(&tree, 0, &mut lines);
+                lines.push(libellus_core::OUTLINE_LIMITATION.to_string());
+            }
+            DocumentToolsSection::Links => {
+                lines.push(libellus_core::LINK_LIMITATION.to_string());
+            }
+            DocumentToolsSection::Fields => {
+                let fields = libellus_core::inspect_fields(&ctx.doc, &ctx.pages);
+                if fields.is_empty() {
+                    lines.push("No form fields were found.".to_string());
+                }
+                for field in fields {
+                    lines.push(format!(
+                        "page {}  {}  {}  value: {}",
+                        field.page, field.name, field.kind, field.value
+                    ));
+                }
+                lines.push(libellus_core::FORM_LIMITATION.to_string());
+            }
+            DocumentToolsSection::Redact => {
+                lines.push(libellus_core::REDACTION_LIMITATION.to_string());
+                lines.push(libellus_core::IMAGE_REDACTION_LIMITATION.to_string());
+            }
+            DocumentToolsSection::Sign => {
+                lines.push(libellus_core::SIGNATURE_LIMITATION.to_string());
+            }
+        }
+        self.ui.document_tools.inventory = lines.join("\n");
+        Ok(())
+    }
+
+    /// Stages one layer's default state for the next Save.
+    pub fn stage_layer(&mut self, visible: bool) -> Result<(), String> {
+        let name = self.ui.document_tools.layer_name.trim().to_string();
+        if name.is_empty() {
+            return Err("Type the exact layer name to change.".to_string());
+        }
+        let typed = self.ui.document_tools.layer_pages.trim();
+        let pages = if typed.is_empty() || typed.eq_ignore_ascii_case("all") {
+            None
+        } else {
+            let count = self
+                .active_tab()
+                .map(|tab| tab.model().page_count() as u32)
+                .ok_or_else(|| "Open a document first.".to_string())?;
+            Some(PageSelection::Indices(
+                crop::parse_pages(typed, count)?.into_iter().collect(),
+            ))
+        };
+        // One page selection applies to all staged layer changes, so a second
+        // stage with different pages replaces the first selection rather than
+        // leaving two contradictory answers in one materialisation.
+        self.pending_edits.layer_pages = pages;
+        self.pending_edits
+            .layer_changes
+            .push(libellus_core::layers::LayerChange { name, visible });
+        self.ui.document_tools.notice = Some(format!(
+            "{} staged for the next Save. Layer changes are not written until then.",
+            if visible { "Showing" } else { "Hiding" }
+        ));
+        Ok(())
+    }
+
+    /// Stages one bookmark addition. The page is an output page, 1-based.
+    pub fn stage_bookmark_add(&mut self) -> Result<(), String> {
+        let form = &self.ui.document_tools;
+        let title = form.bookmark_title.trim().to_string();
+        if title.is_empty() {
+            return Err("Type the exact bookmark title to add.".to_string());
+        }
+        let page = tools_page("Page", &form.bookmark_page)?;
+        let parent = form.bookmark_parent.trim();
+        let parent = if parent.is_empty() {
+            None
+        } else {
+            Some(parent.to_string())
+        };
+        self.pending_edits
+            .bookmarks
+            .push(libellus_core::BookmarkEdit::Add {
+                title,
+                page,
+                parent,
+            });
+        self.ui.document_tools.notice = Some("Bookmark staged for the next Save.".to_string());
+        Ok(())
+    }
+
+    /// Stages the removal of every bookmark with this exact title.
+    pub fn stage_bookmark_remove(&mut self) -> Result<(), String> {
+        let title = self.ui.document_tools.bookmark_title.trim().to_string();
+        if title.is_empty() {
+            return Err("Type the exact bookmark title to remove.".to_string());
+        }
+        self.pending_edits
+            .bookmarks
+            .push(libellus_core::BookmarkEdit::Remove { title });
+        self.ui.document_tools.notice = Some("Bookmark removal staged for the next Save.".to_string());
+        Ok(())
+    }
+
+    /// Stages one link annotation in unrotated output-page space.
+    pub fn stage_link(&mut self) -> Result<(), String> {
+        let form = &self.ui.document_tools;
+        let page = tools_page("Page", &form.link_page)?;
+        let rect = tools_rect(&form.link_rect)?;
+        let kind = form.link_target_kind.trim().to_ascii_lowercase();
+        let target = match kind.as_str() {
+            "page" => libellus_core::LinkTarget::Page(tools_page(
+                "Target page",
+                &form.link_target,
+            )?),
+            "uri" => {
+                let uri = form.link_target.trim().to_string();
+                if uri.is_empty() {
+                    return Err("Type the URI this link should open.".to_string());
+                }
+                libellus_core::LinkTarget::Uri(uri)
+            }
+            _ => return Err("The target must be a page or a URI.".to_string()),
+        };
+        self.pending_edits
+            .links
+            .push(libellus_core::LinkSpec { page, rect, target });
+        self.ui.document_tools.notice = Some("Link staged for the next Save.".to_string());
+        Ok(())
+    }
+
+    /// Stages one new form field. Values stay strings until the writer accepts
+    /// them, so a partially typed dropdown list is not a field definition.
+    pub fn stage_field_add(&mut self) -> Result<(), String> {
+        let form = &self.ui.document_tools;
+        let name = form.field_name.trim().to_string();
+        if name.is_empty() {
+            return Err("Give the field a name.".to_string());
+        }
+        let kind = libellus_core::FieldKind::parse(&form.field_kind)
+            .ok_or_else(|| "Field kind must be text, checkbox or dropdown.".to_string())?;
+        let page = tools_page("Page", &form.field_page)?;
+        let rect = tools_rect(&form.field_rect)?;
+        let options = form
+            .field_options
+            .split(',')
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string)
+            .collect();
+        let value = if form.field_value.trim().is_empty() {
+            None
+        } else {
+            Some(form.field_value.trim().to_string())
+        };
+        self.pending_edits
+            .field_adds
+            .push(libellus_core::FieldSpec {
+                page,
+                name,
+                kind,
+                rect,
+                value,
+                options,
+                // Core derives a size from the rectangle when this is zero;
+                // a hidden field here would be a second, stale copy of that rule.
+                font_size: 0.0,
+            });
+        self.ui.document_tools.notice = Some("Field staged for the next Save.".to_string());
+        Ok(())
+    }
+
+    /// Stages one value for an existing field, matched by its exact name.
+    pub fn stage_field_fill(&mut self) -> Result<(), String> {
+        let form = &self.ui.document_tools;
+        let name = form.field_name.trim().to_string();
+        if name.is_empty() {
+            return Err("Type the exact name of the field to fill.".to_string());
+        }
+        self.pending_edits
+            .field_fills
+            .push(libellus_core::FieldFill {
+                name,
+                value: form.field_value.clone(),
+            });
+        self.ui.document_tools.notice = Some("Field value staged for the next Save.".to_string());
+        Ok(())
+    }
+
+    /// Stages a text or image-pixel redaction. Both refuse the whole write if
+    /// the region cannot be proved clear, so staging only records the region.
+    pub fn stage_redaction(&mut self) -> Result<(), String> {
+        let form = &self.ui.document_tools;
+        let page = tools_page("Page", &form.redact_page)?;
+        let rect = tools_rect(&form.redact_rect)?;
+        if form.redact_images {
+            self.pending_edits
+                .image_redactions
+                .push(libellus_core::ImageRedactionSpec { page, rect });
+        } else {
+            self.pending_edits
+                .redactions
+                .push(libellus_core::RedactionSpec { page, rect });
+        }
+        self.ui.document_tools.notice =
+            Some("Redaction staged for the next Save. It removes content, not just paint.".to_string());
+        Ok(())
+    }
+
+    /// Stages one certificate signature, opening the PKCS#12 file here so a
+    /// bad certificate is a form error rather than a failure during the write.
+    pub fn stage_signature(&mut self) -> Result<(), String> {
+        if !self.pending_edits.signatures.is_empty() {
+            return Err("One certificate signature per save. Save this one before staging another.".to_string());
+        }
+        let form = &self.ui.document_tools;
+        let certificate = PathBuf::from(form.sign_cert.trim());
+        if certificate.as_os_str().is_empty() {
+            return Err("Choose the PKCS#12 certificate file.".to_string());
+        }
+        if !certificate.is_file() {
+            return Err(format!("{} is not a certificate file.", certificate.display()));
+        }
+        let field_name = form.sign_field.trim().to_string();
+        if field_name.is_empty() {
+            return Err("Type the signature field name.".to_string());
+        }
+        let bytes = fs::read(&certificate)
+            .map_err(|error| format!("The certificate could not be read: {error}"))?;
+        let layout = libellus_core::SignatureLayout {
+            page: tools_page("Page", &form.sign_page)?,
+            rect: tools_rect(&form.sign_rect)?,
+            field_name,
+            reason: optional_field(&form.sign_reason),
+            location: optional_field(&form.sign_location),
+            date: form.sign_date.trim().to_string(),
+            name: form.sign_name.trim().to_string(),
+        };
+        let spec = libellus_core::spec_from_pkcs12(layout, &bytes, &form.sign_password)
+            .map_err(|error| error.user_message())?;
+        self.pending_edits.signatures.push(spec);
+        self.ui.document_tools.sign_password.clear();
+        self.ui.document_tools.notice =
+            Some("Certificate signature staged for the next Save.".to_string());
+        Ok(())
+    }
+
+    /// How many writer instructions the document-tools dialog has staged.
+    pub fn staged_document_edit_count(&self) -> usize {
+        let edits = &self.pending_edits;
+        edits.layer_changes.len()
+            + edits.bookmarks.len()
+            + edits.links.len()
+            + edits.field_adds.len()
+            + edits.field_fills.len()
+            + edits.redactions.len()
+            + edits.image_redactions.len()
+            + edits.signatures.len()
+    }
+
+    fn export_destination(&self, format: ExportFormat) -> String {
+        let directory = self.tool_default_dir();
+        let stem = self.output_stem();
+        let path = if format.is_per_page() {
+            directory.join(format!("{stem}_images"))
+        } else {
+            directory.join(format!("{stem}_export.{}", format.extension()))
+        };
+        path.to_string_lossy().into_owned()
+    }
+
+    /// Queues one export through the render worker.
+    ///
+    /// The dialog never constructs a renderer and never writes a file. It builds
+    /// one `ExportSpec`; the render worker extracts or rasterises and encodes,
+    /// then the job worker writes the prepared bytes through the one atomic byte
+    /// writer.
+    pub fn queue_export(&mut self) -> Result<(), String> {
+        if self.job.is_some() {
+            return Err("A job is already running. Wait for it to finish.".to_string());
+        }
+        let format = ExportFormat::parse(&self.ui.export.format).ok_or_else(|| {
+            "Choose txt, md, rtf, html, png, jpg, tiff, docx, xlsx or pptx.".to_string()
+        })?;
+        let destination = PathBuf::from(self.ui.export.output.trim());
+        if format.is_per_page() {
+            if destination.as_os_str().is_empty() {
+                return Err("Type the folder for the exported images.".to_string());
+            }
+            if destination.is_file() {
+                return Err(format!(
+                    "{} is a file, not a folder for the exported images.",
+                    destination.display()
+                ));
+            }
+        } else {
+            Self::validate_output_path(&destination, "output")?;
+        }
+
+        let dpi_message = format!(
+            "DPI must be a whole number between {} and {}.",
+            libellus_core::limits::EXPORT_DPI_MIN,
+            libellus_core::limits::EXPORT_DPI_MAX
+        );
+        let dpi = self
+            .ui
+            .export
+            .dpi
+            .trim()
+            .parse::<u16>()
+            .map_err(|_| dpi_message)?;
+        let jpeg_quality = self
+            .ui
+            .export
+            .jpeg_quality
+            .trim()
+            .parse::<u8>()
+            .map_err(|_| "JPEG quality must be a whole number from 1 to 100.".to_string())?;
+        let pages_text = self.ui.export.pages.clone();
+
+        let (pages, stem) = {
+            let tab = self
+                .active_tab()
+                .ok_or_else(|| "Open a document first.".to_string())?;
+            let indices = crop::parse_pages(&pages_text, tab.model().page_count() as u32)?;
+            let mut pages = Vec::with_capacity(indices.len());
+            for index in indices {
+                let entry = tab.model().pages.get(index as usize).ok_or_else(|| {
+                    format!("Page {} is no longer in this document.", index + 1)
+                })?;
+                pages.push(ExportPage::new(
+                    entry.source_key.clone(),
+                    entry.source_index,
+                    entry.rotation,
+                ));
+            }
+            (pages, self.output_stem())
+        };
+        let spec = ExportSpec {
+            format,
+            destination,
+            stem,
+            pages,
+            dpi,
+            jpeg_quality,
+            policy: CollisionPolicy::KeepBoth,
+        };
+        spec.validate().map_err(|error| error.user_message())?;
+
+        if self.job.is_some() {
+            return Err("A job is already running. Wait for it to finish.".to_string());
+        }
+        let id = libellus_core::JobId::next();
+        let cancel = CancelToken::new();
+        self.job = Some(RunningJob {
+            id,
+            cancel: cancel.clone(),
+            tab: self.active_tab().map(|tab| tab.id()),
+            write_back: false,
+        });
+        self.ui.export.notice = None;
+        self.queue(Command::Export { id, spec, cancel });
+        Ok(())
+    }
+
+    fn queue_tool_job(&mut self, tab: Option<TabId>, job: JobKind) -> Result<(), String> {
+        if self.job.is_some() {
+            return Err("A job is already running. Wait for it to finish.".to_string());
+        }
+        let id = libellus_core::JobId::next();
+        let cancel = CancelToken::new();
+        self.job = Some(RunningJob {
+            id,
+            cancel: cancel.clone(),
+            tab,
+            write_back: false,
+        });
+        self.ui.tools.notice = None;
+        self.queue(Command::Run { id, cancel, job });
+        Ok(())
+    }
+
+    /// Builds one merged plan from the paths typed in the Tools dialog.
+    ///
+    /// Every input is pinned and parsed before a job is queued, so an unreadable
+    /// fourth file leaves no output behind. Pages are appended per input, not per
+    /// distinct source, so merging one file with itself doubles its pages.
+    pub fn queue_merge(&mut self) -> Result<(), String> {
+        let inputs = self.ui.tools.merge_inputs.clone();
+        let paths: Vec<PathBuf> = inputs
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .map(PathBuf::from)
+            .collect();
+        if paths.is_empty() {
+            return Err("Type at least one PDF path, one per line.".to_string());
+        }
+        for path in &paths {
+            if !path.is_file() {
+                return Err(format!("{} is not a file that can be merged.", path.display()));
+            }
+        }
+        let destination = PathBuf::from(self.ui.tools.merge_output.trim());
+        Self::validate_output_path(&destination, "output")?;
+
+        let mut sources: Vec<SourceRef> = Vec::new();
+        let mut pages: Vec<PageEntry> = Vec::new();
+        let mut title = String::new();
+        for path in &paths {
+            let opened = self.sources.open(path).map_err(|error| error.user_message())?;
+            let bytes = self
+                .sources
+                .read_bytes(&opened.key)
+                .map_err(|error| error.user_message())?;
+            let parsed = PdfCtx::from_bytes(&bytes, None).map_err(|error| error.user_message())?;
+            let count = u32::try_from(parsed.page_count())
+                .map_err(|_| "That file has more pages than a plan can index.".to_string())?;
+            let mut source = self
+                .sources
+                .source_ref(&opened.key, count, &parsed.version.to_string())
+                .ok_or_else(|| "The file could not be pinned for editing.".to_string())?;
+            source.path = path.clone();
+            if sources.is_empty() {
+                title = source.stem();
+            }
+            if !sources.iter().any(|known| known.key == source.key) {
+                sources.push(source.clone());
+            }
+            for index in 0..count {
+                pages.push(PageEntry::new(
+                    next_uid(),
+                    source.key.clone(),
+                    index,
+                    Rotation::R0,
+                ));
+            }
+        }
+        if pages.is_empty() {
+            return Err("None of the chosen files has a page to merge.".to_string());
+        }
+
+        let model = DocumentModel {
+            id: format!("app-merge-{}", format::now_ms()),
+            title,
+            sources,
+            pages,
+            metadata: MetadataDraft::default(),
+            ..DocumentModel::default()
+        };
+        self.queue_tool_job(
+            None,
+            JobKind::SaveWith {
+                dest: destination,
+                policy: CollisionPolicy::KeepBoth,
+                mode: SaveMode::Copy,
+                model: Box::new(model),
+                store: self.sources.clone(),
+                materialisation: Box::new(Materialisation::default()),
+            },
+        )
+    }
+
+    /// Queues one output file per ascending, non-overlapping page range.
+    pub fn queue_split(&mut self) -> Result<(), String> {
+        let tab = self
+            .active_tab()
+            .ok_or_else(|| "Open a document first.".to_string())?;
+        let page_count = tab.model().page_count() as u32;
+        let ranges = parse_ranges(&self.ui.tools.split_ranges, page_count)
+            .map_err(|error| error.user_message())?;
+        let dir = PathBuf::from(self.ui.tools.split_dir.trim());
+        if dir.as_os_str().is_empty() {
+            return Err("Type the folder for the split files.".to_string());
+        }
+        if dir.is_file() {
+            return Err(format!("{} is a file, not a folder.", dir.display()));
+        }
+        let stem = tab
+            .model()
+            .sources
+            .first()
+            .map(|source| source.stem())
+            .unwrap_or_else(|| "pages".to_string());
+        let segments: Vec<libellus_core::Segment> = ranges
+            .iter()
+            .map(|range| {
+                libellus_core::Segment::new(
+                    range.first,
+                    range.last,
+                    suggest_range_name(&stem, range.first, range.last),
+                )
+            })
+            .collect();
+        let model = Box::new(tab.model().clone());
+        self.queue_tool_job(
+            Some(tab.id()),
+            JobKind::SplitToDir {
+                dir,
+                segments,
+                model,
+            },
+        )
+    }
+
+    /// Queues a copy written through the compression pass.
+    pub fn queue_compress(&mut self) -> Result<(), String> {
+        let tab = self
+            .active_tab()
+            .ok_or_else(|| "Open a document first.".to_string())?;
+        let preset = CompressPreset::parse(&self.ui.tools.compress_preset)
+            .ok_or_else(|| "Choose web, print or archive.".to_string())?;
+        let quality_text = self.ui.tools.compress_quality.trim();
+        let image_quality = if quality_text.is_empty() {
+            None
+        } else {
+            let quality = quality_text
+                .parse::<u8>()
+                .map_err(|_| "Image quality must be a whole number from 1 to 100.".to_string())?;
+            Some(quality)
+        };
+        let spec = CompressSpec {
+            preset,
+            image_quality,
+        };
+        spec.validate().map_err(|error| error.user_message())?;
+        let destination = PathBuf::from(self.ui.tools.compress_output.trim());
+        Self::validate_output_path(&destination, "output")?;
+        let model = Box::new(tab.model().clone());
+        let mut materialisation = Self::tab_materialisation(tab, &self.pending_crops, &self.pending_edits);
+        materialisation.compress = Some(spec);
+        self.queue_tool_job(
+            Some(tab.id()),
+            JobKind::SaveWith {
+                dest: destination,
+                policy: CollisionPolicy::KeepBoth,
+                mode: SaveMode::Copy,
+                model,
+                store: self.sources.clone(),
+                materialisation: Box::new(materialisation),
+            },
+        )
+    }
+
+    /// Commits the metadata draft to the plan, then queues a copy that writes it.
+    ///
+    /// Untouched fields stay `None`, which `metadata::apply` reads as "keep the
+    /// source value". A field the user cleared is `Some(String::new())`, which is
+    /// the only way to ask for an empty value.
+    pub fn queue_metadata(&mut self) -> Result<(), String> {
+        let tab = self
+            .active_tab()
+            .ok_or_else(|| "Open a document first.".to_string())?;
+        let original = self.ui.tools.metadata_original.clone();
+        let value = self.ui.tools.metadata_value.clone();
+        let changed = |index: usize| value[index] != original[index];
+        let field = |index: usize| -> Option<String> {
+            if changed(index) {
+                Some(value[index].clone())
+            } else {
+                None
+            }
+        };
+        let keywords = if changed(3) {
+            Some(
+                value[3]
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|part| !part.is_empty())
+                    .map(str::to_string)
+                    .collect(),
+            )
+        } else {
+            None
+        };
+        let draft = MetadataDraft {
+            title: field(0),
+            author: field(1),
+            subject: field(2),
+            keywords,
+            creator: field(4),
+        };
+        if draft.is_empty() {
+            return Err("Change at least one metadata field before queuing the edit.".to_string());
+        }
+        let destination = PathBuf::from(self.ui.tools.metadata_output.trim());
+        Self::validate_output_path(&destination, "output")?;
+
+        let model = {
+            let tab = self
+                .active_tab()
+                .ok_or_else(|| "Open a document first.".to_string())?;
+            let mut model = tab.model().clone();
+            model.metadata = draft;
+            model
+        };
+        self.active_tab_mut()
+            .ok_or_else(|| "Open a document first.".to_string())?
+            .session_mut()
+            .commit("edit metadata", |_| Ok(model))
+            .map_err(|error| error.user_message())?;
+
+        let tab = self
+            .active_tab()
+            .ok_or_else(|| "Open a document first.".to_string())?;
+        let model = Box::new(tab.model().clone());
+        let materialisation = Self::tab_materialisation(tab, &self.pending_crops, &self.pending_edits);
+        self.queue_tool_job(
+            Some(tab.id()),
+            JobKind::SaveWith {
+                dest: destination,
+                policy: CollisionPolicy::KeepBoth,
+                mode: SaveMode::Copy,
+                model,
+                store: self.sources.clone(),
+                materialisation: Box::new(materialisation),
+            },
+        )
+    }
+
+    /// Queues a copy with the selected sanitising hazards removed.
+    pub fn queue_sanitise(&mut self) -> Result<(), String> {
+        let tools = &self.ui.tools;
+        let spec = SanitiseSpec {
+            metadata: tools.sanitise_metadata,
+            scripts: tools.sanitise_scripts,
+            hidden_layers: tools.sanitise_hidden_layers,
+            embedded_files: tools.sanitise_embedded_files,
+        };
+        if !spec.any() {
+            return Err("Select at least one hazard to remove.".to_string());
+        }
+        let destination = PathBuf::from(tools.sanitise_output.trim());
+        Self::validate_output_path(&destination, "output")?;
+        let tab = self
+            .active_tab()
+            .ok_or_else(|| "Open a document first.".to_string())?;
+        let model = Box::new(tab.model().clone());
+        let mut materialisation = Self::tab_materialisation(tab, &self.pending_crops, &self.pending_edits);
+        materialisation.sanitise = Some(spec);
+        self.queue_tool_job(
+            Some(tab.id()),
+            JobKind::SaveWith {
+                dest: destination,
+                policy: CollisionPolicy::KeepBoth,
+                mode: SaveMode::Copy,
+                model,
+                store: self.sources.clone(),
+                materialisation: Box::new(materialisation),
+            },
+        )
+    }
+
+    /// Leaves the Markup dialog with the page canvas ready for a drag.
+    ///
+    /// Reading mode is set here so a drawing started from the Comments panel
+    /// still shows the drawing inspector, not the comment list that launched it.
+    pub fn start_markup_drawing(&mut self) {
+        self.ui.annotate_drawing = true;
+        self.ui.mark_capture = MarkCapture::default();
+        self.ui.annotate_notice = None;
+        self.ui.mode = Mode::Pages;
+    }
+
+    /// Stages one baked-mark request for the next Save.
+    ///
+    /// The dialog never writes a PDF. It builds core overlay, background and
+    /// signature specs, then records them at the current history cursor, so
+    /// one submission is one undo step. The write path stays the only writer.
+    pub fn stage_overlay(&mut self) -> Result<usize, String> {
+        let page_count = self
+            .active_tab()
+            .map(|tab| tab.model().page_count() as u32)
+            .ok_or_else(|| "Open a document first.".to_string())?;
+        let pages = crop::parse_pages(&self.ui.overlay.pages, page_count)?;
+        let indices: BTreeSet<u32> = pages.iter().copied().collect();
+        let highest_page = pages.iter().max().map(|index| index + 1).unwrap_or(page_count);
+
+        let anchor_text = self.ui.overlay.anchor.clone();
+        let anchor = overlay::parse_anchor(&anchor_text)
+            .ok_or_else(|| "`{}` is not one of the nine anchors.".replace("{}", &anchor_text))?;
+        let opacity_percent = overlay_number("Opacity", &self.ui.overlay.opacity)?;
+        if !(0.0..=100.0).contains(&opacity_percent) {
+            return Err("Opacity must be between 0 and 100 percent.".to_string());
+        }
+        let opacity = opacity_percent / 100.0;
+        let font_size = overlay_number("Font size", &self.ui.overlay.font_size)?;
+
+        let mut date = self.ui.overlay.date.trim().to_string();
+        let wants_date = self.ui.overlay.kind == OverlayKind::Stamp
+            || (self.ui.overlay.kind == OverlayKind::HeaderFooter
+                && slots_use_date(&self.ui.overlay.header, &self.ui.overlay.footer))
+            || (self.ui.overlay.kind == OverlayKind::PageNumber
+                && self.ui.overlay.page_format.contains("{date}"));
+        if date.is_empty() && wants_date {
+            date = format::today_iso();
+            self.ui.overlay.date = date.clone();
+        }
+
+        let mut batch = StagedMarks {
+            date,
+            ..StagedMarks::default()
+        };
+        let mut staged = 0usize;
+
+        match self.ui.overlay.kind {
+            OverlayKind::Text
+            | OverlayKind::Stamp
+            | OverlayKind::Image
+            | OverlayKind::HeaderFooter
+            | OverlayKind::Bates => {
+                let content = self.watermark_content()?;
+                let mut counter = match &content {
+                    WatermarkContent::Bates { start_at, .. } => {
+                        Some(BatesCounter::new(*start_at))
+                    }
+                    _ => None,
+                };
+                let job = WatermarkJobSpec {
+                    content,
+                    anchor: anchor_text.clone(),
+                    opacity: opacity_percent,
+                    font_size,
+                    pages: if self.ui.overlay.pages.trim().is_empty() {
+                        None
+                    } else {
+                        Some(self.ui.overlay.pages.clone())
+                    },
+                    date: if batch.date.is_empty() {
+                        None
+                    } else {
+                        Some(batch.date.clone())
+                    },
+                };
+                job.validate()?;
+                let spec = Self::overlay_for_job(&job, &indices, &batch.date, counter.as_ref())?;
+                batch.overlays.push(spec);
+                staged += 1;
+                if let Some(counter) = counter.as_mut() {
+                    counter.advance_past(highest_page);
+                    self.ui.overlay.bates_start = counter.next().to_string();
+                }
+            }
+            OverlayKind::PageNumber => {
+                overlay::template::format(
+                    &self.ui.overlay.page_format,
+                    1,
+                    page_count,
+                    &batch.date,
+                )
+                .map_err(|error| error.user_message())?;
+                let mut number = NumberSpec::new(self.ui.overlay.page_format.clone());
+                number.prefix = self.ui.overlay.page_prefix.clone();
+                number.suffix = self.ui.overlay.page_suffix.clone();
+                number.start_at = overlay_u32("Starting page", &self.ui.overlay.page_start)?;
+                number.skip_first = self.ui.overlay.page_skip_first;
+                number.font_size = font_size;
+                number.colour = Rgb::grey(60);
+                let mut spec = OverlaySpec::number(number, Placement::new(anchor), opacity);
+                spec.pages = PageSelection::Indices(indices.clone());
+                batch.overlays.push(spec);
+                staged += 1;
+            }
+            OverlayKind::Background => {
+                let fill = if self.ui.overlay.background_colour.trim().is_empty() {
+                    let path = self.ui.overlay.background_image.trim();
+                    if path.is_empty() {
+                        return Err(
+                            "Choose a background colour, or type the path to a JPEG image."
+                                .to_string(),
+                        );
+                    }
+                    let bytes = fs::read(path)
+                        .map_err(|error| format!("The background image could not be read: {error}"))?;
+                    let image = JpegImage::from_bytes(bytes).map_err(|error| error.user_message())?;
+                    BackgroundFill::Jpeg(image)
+                } else {
+                    let colour = Rgb::parse_hex(&self.ui.overlay.background_colour).ok_or_else(|| {
+                        "Background colour must be six hexadecimal digits, such as #FFF8E1."
+                            .to_string()
+                    })?;
+                    BackgroundFill::Colour(colour)
+                };
+                batch.backgrounds.push(BackgroundSpec::new(
+                    fill,
+                    PageSelection::Indices(indices.clone()),
+                ));
+                staged += 1;
+            }
+            OverlayKind::QuickSign => {
+                let name = self.ui.overlay.sign_name.trim().to_string();
+                if name.is_empty() {
+                    return Err("Type the name to print under the signature.".to_string());
+                }
+                if batch.date.is_empty() {
+                    batch.date = format::today_iso();
+                    self.ui.overlay.date = batch.date.clone();
+                }
+                let image = read_input_image(&self.ui.overlay.sign_image)?;
+                let width_mm =
+                    overlay_number("Signature width", &self.ui.overlay.sign_width_mm)?;
+                let height_mm =
+                    overlay_number("Signature height", &self.ui.overlay.sign_height_mm)?;
+                if width_mm <= 0.0 || height_mm <= 0.0 {
+                    return Err("Signature width and height must be positive millimetres.".to_string());
+                }
+                let mut sign = QuickSign::new(
+                    name,
+                    batch.date.clone(),
+                    image,
+                    Placement::new(anchor),
+                    overlay::mm_to_pt(width_mm),
+                    overlay::mm_to_pt(height_mm),
+                );
+                sign.pages = PageSelection::Indices(indices.clone());
+                batch.signatures.push(sign);
+                staged += 1;
+            }
+        }
+
+        if batch.is_empty() {
+            return Err("Choose the mark to stage.".to_string());
+        }
+        self.active_tab_mut()
+            .ok_or_else(|| "Open a document first.".to_string())?
+            .stage_marks(batch)
+            .map_err(|error| error.user_message())?;
+        self.ui.overlay.notice = None;
+        Ok(staged)
+    }
+
+    fn watermark_content(&self) -> Result<WatermarkContent, String> {
+        let form = &self.ui.overlay;
+        match form.kind {
+            OverlayKind::Text => Ok(WatermarkContent::Text(form.text.clone())),
+            OverlayKind::Stamp => {
+                let kind = form.stamp_kind.trim().to_string();
+                let custom = if StampKind::parse(&kind) == Some(StampKind::Custom) {
+                    Some(form.stamp_text.clone())
+                } else {
+                    None
+                };
+                Ok(WatermarkContent::Stamp { kind, text: custom })
+            }
+            OverlayKind::Image => Ok(WatermarkContent::Image {
+                file: PathBuf::from(form.image_path.trim()),
+                width_mm: optional_number("Image width", &form.image_width_mm)?,
+                height_mm: optional_number("Image height", &form.image_height_mm)?,
+            }),
+            OverlayKind::HeaderFooter => Ok(WatermarkContent::HeaderFooter {
+                header: slots(&form.header),
+                footer: slots(&form.footer),
+                margin_mm: overlay_number("Margin", &form.margin_mm)?,
+            }),
+            OverlayKind::Bates => Ok(WatermarkContent::Bates {
+                prefix: form.bates_prefix.clone(),
+                suffix: form.bates_suffix.clone(),
+                width: overlay_u8("Bates width", &form.bates_width)?,
+                start_at: overlay_u32("Bates start", &form.bates_start)?,
+            }),
+            _ => Err("This kind does not use a watermark job.".to_string()),
+        }
+    }
+
+    /// Builds one core overlay from the shared job, the same way the CLI's
+    /// resolver does. Both call sites feed [`overlay::render`]; neither writes a
+    /// stream of its own.
+    fn overlay_for_job(
+        job: &WatermarkJobSpec,
+        indices: &BTreeSet<u32>,
+        date: &str,
+        bates: Option<&BatesCounter>,
+    ) -> Result<OverlaySpec, String> {
+        let anchor = overlay::parse_anchor(&job.anchor)
+            .ok_or_else(|| format!("`{}` is not one of the nine anchors.", job.anchor))?;
+        let opacity = job.opacity / 100.0;
+        let mut selected = |spec: OverlaySpec| -> OverlaySpec {
+            let mut spec = spec;
+            spec.pages = PageSelection::Indices(indices.clone());
+            spec
+        };
+
+        match &job.content {
+            WatermarkContent::Text(text) => {
+                let mut stamp = TextStamp::new(text.clone());
+                stamp.font_size = job.font_size;
+                stamp.colour = Rgb::grey(128);
+                Ok(selected(OverlaySpec::text(
+                    stamp,
+                    Placement::new(anchor),
+                    opacity,
+                )))
+            }
+            WatermarkContent::Stamp { kind, text } => {
+                let parsed = StampKind::parse(kind).ok_or_else(|| {
+                    format!("`{kind}` is not a stamp. Use approved, draft or custom.")
+                })?;
+                let body = overlay::stamp::format_stamp(parsed, text.as_deref(), date)
+                    .map_err(|error| error.user_message())?;
+                let mut stamp = TextStamp::new(body);
+                stamp.font_size = job.font_size;
+                stamp.colour = Rgb::grey(128);
+                Ok(selected(OverlaySpec::text(
+                    stamp,
+                    Placement::new(anchor),
+                    opacity,
+                )))
+            }
+            WatermarkContent::Image {
+                file,
+                width_mm,
+                height_mm,
+            } => {
+                let image = read_input_image(&file.to_string_lossy())?;
+                let (w_px, h_px) = (f64::from(image.width()), f64::from(image.height()));
+                if w_px <= 0.0 || h_px <= 0.0 {
+                    return Err("The image stamp has no usable pixels.".to_string());
+                }
+                let (width_pt, height_pt) = match (width_mm, height_mm) {
+                    (Some(w), Some(h)) => (overlay::mm_to_pt(*w), overlay::mm_to_pt(*h)),
+                    (Some(w), None) => {
+                        let width_pt = overlay::mm_to_pt(*w);
+                        (width_pt, width_pt * h_px / w_px)
+                    }
+                    (None, Some(h)) => {
+                        let height_pt = overlay::mm_to_pt(*h);
+                        (height_pt * w_px / h_px, height_pt)
+                    }
+                    (None, None) => (w_px, h_px),
+                };
+                Ok(selected(OverlaySpec::image(
+                    ImageStamp::with_image(width_pt, height_pt, image),
+                    Placement::new(anchor),
+                    opacity,
+                )))
+            }
+            WatermarkContent::HeaderFooter {
+                header,
+                footer,
+                margin_mm,
+            } => {
+                let mut block = HeaderFooterSpec::new();
+                block.header = header.clone();
+                block.footer = footer.clone();
+                block.font_size = job.font_size;
+                block.colour = Rgb::grey(60);
+                block.margin_mm = *margin_mm;
+                Ok(selected(OverlaySpec::header_footer(block, opacity)))
+            }
+            WatermarkContent::Bates {
+                prefix,
+                suffix,
+                width,
+                start_at,
+            } => {
+                let mut spec = BatesSpec::new(prefix.clone(), *width, *start_at)
+                    .map_err(|reason| reason.to_string())?;
+                spec.suffix = suffix.clone();
+                spec.font_size = job.font_size;
+                let number = match bates {
+                    Some(counter) => counter.number_spec(&spec),
+                    None => spec.number_spec(),
+                };
+                Ok(selected(OverlaySpec::number(
+                    number,
+                    Placement::new(anchor),
+                    opacity,
+                )))
+            }
+        }
+    }
+
+    /// Stages one markup request as a plan edit plus a side-store mark.
+    ///
+    /// The footprint goes through `Session::commit`, so one dialog submission is
+    /// one undo step. The full mark stays in `AnnotationStore`; `queue_save`
+    /// materialises it through the same writer every save uses. Each page gets
+    /// its own serial because a centred mark can have a different rectangle on
+    /// each page, and the writer refuses a mark whose two rectangles disagree.
+    pub fn stage_annotation(&mut self) -> Result<usize, String> {
+        let page_count = self
+            .active_tab()
+            .map(|tab| tab.model().page_count() as u32)
+            .ok_or_else(|| "Open a document first.".to_string())?;
+        if self.ui.annotate_pages.trim().is_empty() {
+            return Err("Type at least one page number.".to_string());
+        }
+        let pages = crop::parse_pages(&self.ui.annotate_pages, page_count)?;
+
+        let number = |name: &str, text: &str| -> Result<f64, String> {
+            let value = text
+                .trim()
+                .parse::<f64>()
+                .map_err(|_| format!("{name} must be a number of points."))?;
+            if !value.is_finite() {
+                return Err(format!("{name} must be a finite number."));
+            }
+            Ok(value)
+        };
+        let left = number("Left", &self.ui.annotate_rect[0])?;
+        let bottom = number("Bottom", &self.ui.annotate_rect[1])?;
+        let right = number("Right", &self.ui.annotate_rect[2])?;
+        let top = number("Top", &self.ui.annotate_rect[3])?;
+        if right <= left || top <= bottom {
+            return Err("Right must be above Left and Top must be above Bottom.".to_string());
+        }
+        let base = PdfRect::new(left, bottom, right, top);
+        let centre = self.ui.annotate_centre;
+
+        let targets = {
+            let tab = self
+                .active_tab()
+                .ok_or_else(|| "Open a document first.".to_string())?;
+            let mut targets = Vec::with_capacity(pages.len());
+            for index in pages {
+                let entry = tab
+                    .model()
+                    .pages
+                    .get(index as usize)
+                    .ok_or_else(|| format!("Page {} is no longer in this document.", index + 1))?;
+                let rect = if centre {
+                    let Some(page_box) = tab.page_box(entry.source_index) else {
+                        return Err(format!(
+                            "Page {} has no geometry yet. Wait for the page to draw, or type a rectangle.",
+                            index + 1
+                        ));
+                    };
+                    if page_box.width_pt <= 0.0 || page_box.height_pt <= 0.0 {
+                        return Err(format!(
+                            "Page {} has no usable geometry. Type a rectangle instead.",
+                            index + 1
+                        ));
+                    }
+                    let width = base.width().min(page_box.width_pt * 0.8);
+                    let height = base.height().min(page_box.height_pt * 0.8);
+                    PdfRect::new(
+                        (page_box.width_pt - width) / 2.0,
+                        (page_box.height_pt - height) / 2.0,
+                        (page_box.width_pt + width) / 2.0,
+                        (page_box.height_pt + height) / 2.0,
+                    )
+                } else {
+                    base
+                };
+                targets.push(MarkTarget {
+                    page: index,
+                    uid: entry.uid,
+                    geometry: MarkGeometry::Rect(rect),
+                });
+            }
+            targets
+        };
+
+        self.stage_mark_targets("add markup", targets)
+    }
+
+    /// Records one display point for the drag on one page.
+    ///
+    /// The pointer is in widget points; `PageTransform` owns every further
+    /// conversion. Scaling from the painted rectangle into that display frame
+    /// happens here once, so the writer never sees a screen coordinate.
+    pub fn capture_mark_point(
+        &mut self,
+        uid: Uid,
+        area: egui::Rect,
+        transform: PageTransform,
+        pointer: egui::Pos2,
+    ) {
+        let (display_w, display_h) = transform.display_size();
+        let width = area.width().max(1.0);
+        let height = area.height().max(1.0);
+        let u = (((pointer.x - area.min.x) / width) as f64 * display_w)
+            .clamp(0.0, display_w) as f32;
+        let v = (((pointer.y - area.min.y) / height) as f64 * display_h)
+            .clamp(0.0, display_h) as f32;
+
+        if self.ui.mark_capture.uid_raw != uid.raw() {
+            self.ui.mark_capture = MarkCapture {
+                uid_raw: uid.raw(),
+                points: Vec::new(),
+            };
+        }
+        if self.ui.mark_capture.points.last() != Some(&(u, v)) {
+            self.ui.mark_capture.points.push((u, v));
+        }
+    }
+
+    /// Turns the finished drag into one staged mark.
+    ///
+    /// A rectangle mark uses `rect_to_pdf`, which maps all four corners because a
+    /// rotation does not keep a rectangle axis-aligned. Ink maps each point in
+    /// order and keeps the order in the stroke; reversing it would change the
+    /// written `/InkList`.
+    pub fn finish_mark_capture(&mut self, transform: PageTransform) -> Result<(), String> {
+        let capture = std::mem::take(&mut self.ui.mark_capture);
+        if capture.points.len() < 2 {
+            return Err("Drag across the page to place a mark.".to_string());
+        }
+        let uid = Uid::from_raw(capture.uid_raw);
+        let index = self
+            .active_tab()
+            .and_then(|tab| tab.model().index_of(uid))
+            .ok_or_else(|| "That page is no longer in this document.".to_string())?
+            as u32;
+
+        let geometry = if self.ui.annotate_kind == MarkKind::Ink {
+            let points = capture
+                .points
+                .iter()
+                .map(|(u, v)| transform.to_pdf(*u as f64, *v as f64))
+                .collect::<Vec<_>>();
+            MarkGeometry::Ink(points)
+        } else {
+            let first = capture.points.first().expect("the length was checked");
+            let last = capture.points.last().expect("the length was checked");
+            MarkGeometry::Rect(transform.rect_to_pdf(
+                first.0 as f64,
+                first.1 as f64,
+                last.0 as f64,
+                last.1 as f64,
+            ))
+        };
+
+        self.stage_mark_targets(
+            "draw markup",
+            vec![MarkTarget {
+                page: index,
+                uid,
+                geometry,
+            }],
+        )?;
+        self.ui.notice = Some("Markup staged. Save writes the markup.".to_string());
+        Ok(())
+    }
+
+    /// Commits one set of marks, whether the geometry came from the form or from
+    /// a drag. Both routes share validation and serial allocation, so a mark
+    /// cannot have one set of rules on one surface and another on the other.
+    fn stage_mark_targets(&mut self, label: &str, targets: Vec<MarkTarget>) -> Result<usize, String> {
+        if targets.is_empty() {
+            return Err("Choose at least one page.".to_string());
+        }
+        let colour = Rgb::parse_hex(&self.ui.annotate_colour)
+            .ok_or_else(|| "Colour must be six hexadecimal digits, such as #FFE25C.".to_string())?;
+        let opacity = self
+            .ui
+            .annotate_opacity
+            .trim()
+            .parse::<f64>()
+            .map_err(|_| "Opacity must be a number between 0 and 1.".to_string())?;
+        if !opacity.is_finite() || !(0.0..=1.0).contains(&opacity) {
+            return Err("Opacity must be between 0 and 1.".to_string());
+        }
+        let kind = self.ui.annotate_kind;
+        let author = self.ui.annotate_author.trim().to_string();
+        let contents = self.ui.annotate_contents.clone();
+
+        let (mut model, first_serial) = {
+            let tab = self
+                .active_tab()
+                .ok_or_else(|| "Open a document first.".to_string())?;
+            (tab.model().clone(), tab.next_annotation_id().0)
+        };
+
+        let count = targets.len();
+        let mut serial = first_serial;
+        let mut marks = Vec::with_capacity(count);
+        let mut comments = Vec::with_capacity(count);
+        for target in targets {
+            let id = AnnotationId(serial);
+            serial = serial.saturating_add(1);
+            let mut mark = match target.geometry {
+                MarkGeometry::Rect(rect) => rect_mark(id, kind, rect, colour)?,
+                MarkGeometry::Ink(points) => Annotation::ink(
+                    id,
+                    vec![InkStroke::new(points, INK_STROKE_WIDTH)],
+                )
+                .map_err(|error| error.user_message())?,
+            };
+            mark.colour = colour;
+            mark.opacity = opacity;
+            mark.author = author.clone();
+            mark.contents = contents.clone();
+            mark.validate().map_err(|error| error.user_message())?;
+
+            model.annots.entry(target.uid).or_default().push(AnnotFootprint {
+                id: mark.id.nm(),
+                rect: mark.rect,
+            });
+            comments.push(CommentRecord {
+                page: target.page + 1,
+                nm: mark.id.nm(),
+                subtype: mark.subtype().to_string(),
+                author: mark.author.clone(),
+                date: mark.created.clone(),
+                body: mark.contents.clone(),
+                resolved: false,
+                editable: true,
+            });
+            marks.push(mark);
+        }
+
+        let tab = self
+            .active_tab_mut()
+            .ok_or_else(|| "Open a document first.".to_string())?;
+        tab.session_mut()
+            .commit(label, |_| Ok(model))
+            .map_err(|error| error.user_message())?;
+        for mark in marks {
+            tab.insert_annotation(mark);
+        }
+        for comment in comments {
+            tab.add_comment(comment);
+        }
+        self.ui.annotate_notice = None;
+        Ok(count)
+    }
+
+    /// Flips one Libellus comment between open and resolved.
+    pub fn toggle_comment_resolved(&mut self, nm: &str) -> bool {
+        let resolved = self
+            .active_tab()
+            .and_then(|tab| tab.comments().iter().find(|comment| comment.nm == nm))
+            .map(|comment| comment.resolved)
+            .unwrap_or(false);
+        match self.active_tab_mut() {
+            Some(tab) => tab.set_comment_resolved(nm, !resolved),
+            None => false,
+        }
+    }
+
+    /// Edits a Libellus comment's author and text in the mark and the row.
+    ///
+    /// This changes no page geometry, so it is not a plan edit and does not add
+    /// an undo step. Undo already covers placement, deletion and page structure;
+    /// a text correction that could not be undone would be a different rule from
+    /// the one markup uses.
+    pub fn edit_annotation_text(
+        &mut self,
+        nm: &str,
+        author: String,
+        body: String,
+    ) -> Result<(), String> {
+        if annot::parse_nm(nm).is_none() {
+            return Err("Only Libellus comments can be edited here.".to_string());
+        }
+        let tab = self
+            .active_tab_mut()
+            .ok_or_else(|| "Open a document first.".to_string())?;
+        if !tab.set_comment_text(nm, author, body) {
+            return Err("That comment is no longer in this document.".to_string());
+        }
+        Ok(())
+    }
+
+    /// Removes a mark from the plan. The mark stays in the side store until a
+    /// write so undo can put its footprint back; the save path derives removals
+    /// from the difference between the store and the plan.
+    pub fn delete_annotation(&mut self, nm: &str) -> Result<(), String> {
+        if annot::parse_nm(nm).is_none() {
+            return Err("Only Libellus marks can be deleted here.".to_string());
+        }
+        let mut model = self
+            .active_tab()
+            .ok_or_else(|| "Open a document first.".to_string())?
+            .model()
+            .clone();
+        let mut found = false;
+        for list in model.annots.values_mut() {
+            let before = list.len();
+            list.retain(|footprint| footprint.id != nm);
+            found |= list.len() != before;
+        }
+        if !found {
+            return Err("That mark is no longer on a page in this document.".to_string());
+        }
+        model.annots.retain(|_, list| !list.is_empty());
+        self.active_tab_mut()
+            .ok_or_else(|| "Open a document first.".to_string())?
+            .session_mut()
+            .commit("delete markup", |_| Ok(model))
+            .map_err(|error| error.user_message())?;
+        Ok(())
+    }
+
+    /// True when a stored mark has no footprint in the current plan, so the next
+    /// save will remove it from the written file.
+    pub fn annotation_pending_removal(&self, nm: &str) -> bool {
+        let Some(tab) = self.active_tab() else {
+            return false;
+        };
+        let Some(serial) = annot::parse_nm(nm) else {
+            return false;
+        };
+        tab.annotations().get(AnnotationId(serial)).is_some()
+            && !tab
+                .model()
+                .annots
+                .values()
+                .flatten()
+                .any(|footprint| footprint.id == nm)
+    }
+
+    /// Collects the side inputs a tab has staged for the next write.
+    ///
+    /// Save and the four document tools both call this, so a staged crop,
+    /// watermark or markup cannot appear in one output and vanish from the
+    /// other. The file tools add their own compression or sanitise spec after
+    /// this helper returns.
+    fn tab_materialisation(
+        tab: &Tab,
+        crops: &BTreeMap<u32, CropRequest>,
+        edits: &PendingDocumentEdits,
+    ) -> Materialisation {
+        let live_nms: BTreeSet<String> = tab
+            .model()
+            .annots
+            .values()
+            .flatten()
+            .map(|footprint| footprint.id.clone())
+            .collect();
+        let removed_annots = tab
+            .annotations()
+            .iter()
+            .filter(|mark| !live_nms.contains(&mark.id.nm()))
+            .map(|mark| mark.id)
+            .collect();
+        let staged = tab.staged_marks();
+        Materialisation {
+            annotations: tab.annotations().clone(),
+            removed_annots,
+            backgrounds: staged.backgrounds,
+            overlays: staged.overlays,
+            signatures: staged.signatures,
+            date: staged.date,
+            crops: crops.clone(),
+            layers: libellus_core::layers::LayerMaterialisation {
+                changes: edits.layer_changes.clone(),
+                pages: edits.layer_pages.clone(),
+            },
+            bookmark_edits: edits.bookmarks.clone(),
+            links: edits.links.clone(),
+            form_adds: edits.field_adds.clone(),
+            form_fills: edits.field_fills.clone(),
+            redactions: edits.redactions.clone(),
+            image_redactions: edits.image_redactions.clone(),
+            certificate_signatures: edits.signatures.clone(),
+            ..Materialisation::default()
+        }
+    }
+
+    /// Queues one save through the single write path.
+    ///
+    /// The dialog owns the destination and the collision choice; the mode owns
+    /// the origin rule. A write-back keeps the tab's origin, a copy does not,
+    /// confusing the two is how "Save a copy" silently retargets later saves.
+    /// Staged crops are cloned, not moved: a failed write must leave them ready
+    /// for the next attempt, so only `JobDone` clears them.
+    pub fn queue_save(&mut self, path: &Path, policy: CollisionPolicy, copy: bool) -> Result<(), String> {
+        if path.as_os_str().is_empty() {
+            return Err("Type a destination path.".to_string());
+        }
+        if path.is_dir() {
+            return Err(format!("{} is a folder, not a PDF path.", path.display()));
+        }
+        let Some(parent) = path.parent() else {
+            return Err("Choose a destination inside an existing folder.".to_string());
+        };
+        if !parent.as_os_str().is_empty() && !parent.is_dir() {
+            return Err(format!("The folder {} does not exist.", parent.display()));
+        }
+        if self.job.is_some() {
+            return Err("A save is already running. Wait for it to finish.".to_string());
+        }
+
+        let Some(tab) = self.active_tab() else {
+            return Err("Open a document first.".to_string());
+        };
+        let tab_id = tab.id();
+        let model = Box::new(tab.model().clone());
+        let write_back = !copy;
+        let mode = if copy { SaveMode::Copy } else { SaveMode::WriteBack };
+        let materialisation = Self::tab_materialisation(tab, &self.pending_crops, &self.pending_edits);
+        let id = libellus_core::JobId::next();
+        let cancel = CancelToken::new();
+        self.job = Some(RunningJob {
+            id,
+            cancel: cancel.clone(),
+            tab: Some(tab_id),
+            write_back,
+        });
+        self.ui.save_notice = None;
+        self.queue(Command::Run {
+            id,
+            cancel,
+            job: JobKind::SaveWith {
+                dest: path.to_path_buf(),
+                policy,
+                mode,
+                model,
+                store: self.sources.clone(),
+                materialisation: Box::new(materialisation),
+            },
+        });
+        Ok(())
+    }
+
+    /// Cancels the visible job. The token is the stop mechanism; the command
+    /// exists so the worker has a chance to report `JobDone(cancelled)` rather
+    /// than leaving a slot with no terminal event.
+    pub fn cancel_job(&mut self) {
+        if let Some(job) = &self.job {
+            job.cancel.cancel();
+            self.queue(Command::Cancel { job: job.id });
+        }
+    }
+
+    /// Requests the first source page's text and switches to the panel.
+    pub fn request_text(&mut self) {
+        self.request_text_page(0);
+    }
+
+    /// Requests one source page's text. The index is a source index, which is
+    /// what the renderer addresses; the plan may place that source page at a
+    /// different position after Organize.
+    pub fn request_text_page(&mut self, index: u32) {
+        let Some(tab) = self.active_tab_mut() else {
+            return;
+        };
+        let page = tab
+            .model()
+            .pages
+            .iter()
+            .find(|page| page.source_index == index)
+            .or_else(|| tab.model().pages.first());
+        let Some(page) = page else {
+            return;
+        };
+        let key = page.source_key.clone();
+        let source_index = page.source_index;
+        let generation = tab.next_text_generation();
+        tab.set_text_page(source_index);
+        self.ui.mode = crate::state::ui::Mode::Text;
+        self.queue(Command::ExtractText {
+            key,
+            index: source_index,
+            generation,
+        });
+    }
+
+    /// The screen the shell draws.
+    ///
+    /// The startup panel comes first and has no exception: when the renderer is
+    /// unusable, no tab, palette or dialog is reachable, because every one of them
+    /// would be a surface that cannot show a page. That is `native/docs/ADR.md`
+    /// ADR-14's requirement, and `native/docs/PLAN.md` T-33 acceptance 2 states it
+    /// as "the only screen reachable".
+    pub fn screen(&self) -> Screen {
+        if let RenderStatus::Unavailable(reason) = &self.render {
+            return Screen::StartupError(reason.clone());
+        }
+        if self.tabs.is_empty() {
+            Screen::Home
+        } else {
+            Screen::Workspace
+        }
+    }
+
+    pub fn active_tab(&self) -> Option<&Tab> {
+        self.tabs.active_tab()
+    }
+
+    pub fn active_tab_mut(&mut self) -> Option<&mut Tab> {
+        self.tabs.active_tab_mut()
+    }
+
+    /// What the registry is asked about the current moment.
+    ///
+    /// One field is still a constant and says so: no document has had its
+    /// permissions read yet, so `document_editable` is true for any open tab and
+    /// `permissions` allows everything. Page selection is real state now and is
+    /// read from the active tab, so a command's availability follows what the
+    /// user actually selected.
+    pub fn command_context(&self) -> CommandContext {
+        match self.tabs.active_tab() {
+            Some(tab) => CommandContext {
+                document_open: true,
+                has_page_selection: tab.has_selection(),
+                document_editable: true,
+                can_undo: tab.session().can_undo(),
+                can_redo: tab.session().can_redo(),
+                dirty: tab.dirty(),
+                permissions: libellus_core::pdf::encrypt::PermissionSet::all(),
+            },
+            None => CommandContext::default(),
+        }
+    }
+
+    /// Drops selected identities that an edit or undo removed from the plan.
+    pub fn prune_selection(&mut self) {
+        if let Some(tab) = self.tabs.active_tab_mut() {
+            tab.prune_selection();
+        }
+    }
+
+    /// Returns from Organize to reading and clears the page selection.
+    fn leave_organize(&mut self) {
+        self.ui.mode = Mode::Pages;
+        self.tabs.clear_all_selections();
+    }
+
+    /// Applies one worker event.
+    ///
+    /// Two events can mean "there is no renderer", and they arrive on different
+    /// paths. `RenderUnavailable` is the designed one (ADR-14: a failed bind reports
+    /// itself this way before any document exists) and carries the reason the panel
+    /// needs. `OpenFailed` with `PdfiumMissing` is the same fact discovered later,
+    /// on the first open, and it is mapped to `Other` because the message is already
+    /// phrased for a person even though the searched paths are lost — a panel with
+    /// the cause and no paths is worse than the designed one and better than a
+    /// canvas that silently draws nothing.
+    ///
+    /// `OcrModelMissing` is **not** routed here. `native/docs/ARCHITECTURE.md` §10
+    /// gives that code an inline message in the OCR dialog, and blanking the window
+    /// for a missing language pack would take away a working PDF editor over a
+    /// feature the user may not have asked for. `native/docs/PLAN.md` T-33
+    /// acceptance 2 names both codes; this is the one place that reading is narrowed,
+    /// and it is recorded rather than quietly taken.
+    pub fn apply_event(&mut self, event: Event) {
+        match event {
+            Event::RenderUnavailable { reason } => {
+                self.drop_find_results();
+                self.render = RenderStatus::Unavailable(reason);
+            }
+            Event::Opened { key, path, info } => self.on_opened(key, path, info),
+            Event::OpenFailed {
+                code: ErrorCode::PdfiumMissing,
+                message,
+                ..
+            } => {
+                self.pending_open = None;
+                self.render = RenderStatus::Unavailable(RenderUnavailableReason::Other(message));
+            }
+            Event::OpenFailed { message, .. } => {
+                self.pending_open = None;
+                self.ui.notice = Some(message);
+            }
+            Event::TextExtracted {
+                key,
+                index,
+                generation,
+                lines,
+            } => {
+                let mut applied = false;
+                if let Some(tab) = self.active_tab_mut() {
+                    let names_source = tab
+                        .model()
+                        .pages
+                        .iter()
+                        .any(|page| page.source_key == key);
+                    if names_source && generation == tab.text_generation() {
+                        tab.set_text(index, lines);
+                        applied = true;
+                    }
+                }
+                if !applied {
+                    self.ui.notice = Some(
+                        "Text from an older page arrived after the page changed.".to_string(),
+                    );
+                }
+            }
+            Event::SearchHits {
+                generation,
+                index,
+                hits,
+            } => {
+                if !self.ui.find.open || generation != self.ui.find.generation {
+                    return;
+                }
+                for hit in hits {
+                    self.ui.find.hits.push(FindHit {
+                        page: index,
+                        rect: hit.rect,
+                        snippet: hit.snippet,
+                    });
+                }
+                let count = self.ui.find.hits.len();
+                self.ui.find.status = format!(
+                    "{count} result{} so far",
+                    if count == 1 { "" } else { "s" }
+                );
+            }
+            Event::SearchDone {
+                generation,
+                scanned: _,
+                cancelled,
+            } => {
+                if !self.ui.find.open || generation != self.ui.find.generation {
+                    return;
+                }
+                self.search_pending = self.search_pending.saturating_sub(1);
+                if self.search_pending > 0 {
+                    return;
+                }
+                self.ui.find.scanning = false;
+                self.search_cancel = None;
+                let count = self.ui.find.hits.len();
+                self.ui.find.current = self.ui.find.current.min(count.saturating_sub(1));
+                self.ui.find.status = if cancelled {
+                    format!("Search stopped. {count} result{} shown.", if count == 1 { "" } else { "s" })
+                } else if count == 0 {
+                    format!(
+                        "No page contains \"{}\". Check the spelling or turn off Match case.",
+                        self.ui.find.query
+                    )
+                } else {
+                    format!(
+                        "{count} result{} in this document. Use the arrows or Enter to move between them.",
+                        if count == 1 { "" } else { "s" }
+                    )
+                };
+            }
+            Event::ComparePrepared { job, report } => {
+                if self.compare_job != Some(job) {
+                    return;
+                }
+                // The worker sends `JobDone` immediately after this event. Leave
+                // the job slot alone so that terminal event is not dropped; only
+                // the dialog's text is filled here.
+                self.ui.compare.report = render_compare_report(&report);
+            }
+            Event::ExportPrepared {
+                job,
+                files,
+                pages: _,
+                note,
+            } => {
+                let Some(running) = self.job.as_ref().filter(|running| running.id == job) else {
+                    return;
+                };
+                let cancel = running.cancel.clone();
+                self.queue(Command::Run {
+                    id: job,
+                    job: JobKind::WriteExport { files, note },
+                    cancel,
+                });
+            }
+            Event::Progress { progress } => {
+                if self.job.as_ref().map(|job| job.id) == Some(progress.job) {
+                    self.ui.progress = Some(progress);
+                }
+            }
+            Event::JobDone {
+                job,
+                ok,
+                code,
+                message,
+                payload,
+            } => {
+                if self.job.as_ref().map(|running| running.id) != Some(job) {
+                    return;
+                }
+                let running = self.job.take().expect("the id was matched above");
+                if let Some(scratch) = self.scratch_pngs.remove(&job) {
+                    // The job that read this PNG has ended, successfully or not.
+                    // Leaving it behind would make every capture a leaked file.
+                    let _ = fs::remove_file(&scratch);
+                }
+                self.ui.progress = None;
+                let compared = self.compare_job == Some(job);
+                if compared {
+                    self.compare_job = None;
+                }
+
+                if ok {
+                    if let Some(path) = payload.as_ref().and_then(|payload| payload.path.as_ref()) {
+                        if running.write_back {
+                            if let Some(tab) = running.tab.and_then(|id| self.tabs.get_mut(id)) {
+                                let live_nms: BTreeSet<String> = tab
+                                    .model()
+                                    .annots
+                                    .values()
+                                    .flatten()
+                                    .map(|footprint| footprint.id.clone())
+                                    .collect();
+                                tab.set_origin(path.clone());
+                                tab.session_mut().mark_saved();
+                                tab.prune_comments(&live_nms);
+                                tab.clear_staged_marks();
+                            }
+                            self.pending_crops.clear();
+                            self.pending_edits = PendingDocumentEdits::default();
+                        }
+                        self.prefs.note_save(path);
+                    }
+                }
+
+                let notice = message.or_else(|| {
+                    if ok {
+                        None
+                    } else {
+                        code.map(|code| format!("The job failed with {code:?}."))
+                    }
+                }).or_else(|| {
+                    if ok {
+                        Some("The job finished.".to_string())
+                    } else {
+                        Some("The job did not finish.".to_string())
+                    }
+                });
+                if compared {
+                    // A comparison that failed has no `ComparePrepared`, so the
+                    // dialog would otherwise sit empty behind the status bar.
+                    self.ui.compare.notice = if ok { None } else { notice.clone() };
+                }
+                self.ui.notice = notice;
+            }
+            _ => {}
+        }
+    }
+
+    fn on_opened(
+        &mut self,
+        key: libellus_core::SourceKey,
+        path: PathBuf,
+        info: libellus_core::DocInfo,
+    ) {
+        self.render = RenderStatus::Available;
+        if self.pending_open.as_deref() != Some(path.as_path()) {
+            self.ui.notice = Some(
+                "A document finished opening after the open was replaced.".to_string(),
+            );
+            return;
+        }
+        self.pending_open = None;
+
+        let opened = match self.sources.open(&path) {
+            Ok(opened) => opened,
+            Err(error) => {
+                self.ui.notice = Some(error.user_message());
+                return;
+            }
+        };
+        if opened.key != key {
+            self.ui.notice = Some(
+                "The file changed identity while it was opening. Reopen it to be safe.".to_string(),
+            );
+            return;
+        }
+        let Some(source) = self
+            .sources
+            .source_ref(&key, info.page_count, &info.pdf_version)
+        else {
+            self.ui.notice = Some("The opened file could not be pinned for editing.".to_string());
+            return;
+        };
+
+        let mut model = identity(&[source]);
+        for (source_index, footprint) in info.annotation_footprints {
+            let uids: Vec<_> = model
+                .pages
+                .iter()
+                .filter(|page| page.source_index == source_index)
+                .map(|page| page.uid)
+                .collect();
+            for uid in uids {
+                let list = model.annots.entry(uid).or_default();
+                if !list.iter().any(|known| known.id == footprint.id) {
+                    list.push(footprint.clone());
+                }
+            }
+        }
+
+        let annotations = info.annotations;
+        let comments = info.comments;
+        let annotation_floor = info.annotation_floor;
+        let tab_id = self.tabs.open(model);
+        if let Some(tab) = self.tabs.get_mut(tab_id) {
+            tab.set_origin(path.clone());
+            tab.set_page_boxes(info.boxes);
+            tab.set_source_info(info.info);
+            tab.set_annotations(annotations, annotation_floor);
+            tab.set_comments(comments);
+        }
+        self.clear_transient_ui();
+        self.prefs.note_recent(&path, info.page_count, format::now_ms());
+    }
+
+    /// Drains every queued event. Returns how many were applied, which is what a
+    /// frame-time report would count.
+    pub fn drain(&mut self, events: &Receiver<Event>) -> usize {
+        let mut drained = 0;
+        while let Ok(event) = events.try_recv() {
+            self.apply_event(event);
+            drained += 1;
+        }
+        drained
+    }
+
+    /// Dismisses the topmost layer.
+    ///
+    /// The order is `docs/PRD.md` §7.2's: search, then overlay, then selection,
+    /// then mode. The palette is drawn over the modal, so it closes first.
+    /// Leaving Organize clears the selection too: Ctrl+R means the page there
+    /// and the view here, and a stale selection would make the more specific
+    /// command win in the wrong mode.
+    pub fn escape(&mut self) -> EscapeOutcome {
+        if self.ui.find.open {
+            let focus = self.close_find();
+            return EscapeOutcome::Consumed(focus);
+        }
+        if self.ui.palette.is_open() {
+            return EscapeOutcome::Consumed(self.ui.palette.close());
+        }
+        if self.ui.modal.is_some() {
+            return EscapeOutcome::Consumed(self.ui.close_modal());
+        }
+        if !self.ui.mark_capture.points.is_empty() {
+            self.ui.mark_capture = MarkCapture::default();
+            return EscapeOutcome::Consumed(None);
+        }
+        if self.ui.annotate_drawing {
+            self.ui.annotate_drawing = false;
+            return EscapeOutcome::Consumed(None);
+        }
+        if self.ui.mode != Mode::Pages {
+            self.leave_organize();
+            return EscapeOutcome::Consumed(None);
+        }
+        EscapeOutcome::Nothing
+    }
+
+    /// Commits one plan operation to the selected pages.
+    ///
+    /// The selection is copied before the mutation because the operation returns
+    /// a new model; keeping a borrow of the old one across the commit would let
+    /// the undo snapshot and the new plan disagree about which pages were used.
+    /// Staged crops are keyed by output index, so a structural edit clears them
+    /// rather than letting an old crop land on a different page.
+    fn apply_to_selection<F>(&mut self, label: &str, structural: bool, mutate: F) -> CommandOutcome
+    where
+        F: FnOnce(&DocumentModel, &[Uid]) -> Result<DocumentModel, CoreError>,
+    {
+        let Some(tab) = self.tabs.active_tab() else {
+            return CommandOutcome::NothingToDo;
+        };
+        let uids = tab.selected_uids();
+        if uids.is_empty() {
+            return CommandOutcome::NothingToDo;
+        }
+        let candidate = mutate(tab.model(), &uids);
+        let changed = match &candidate {
+            Ok(next) => next != tab.model(),
+            Err(_) => false,
+        };
+        let Some(tab) = self.tabs.active_tab_mut() else {
+            return CommandOutcome::NothingToDo;
+        };
+        match candidate {
+            Ok(model) => {
+                if let Err(error) = tab.session_mut().commit(label, |_| Ok(model)) {
+                    self.ui.notice = Some(error.user_message());
+                    return CommandOutcome::NothingToDo;
+                }
+                tab.prune_selection();
+                if structural && changed && !self.pending_crops.is_empty() {
+                    self.pending_crops.clear();
+                    self.ui.notice = Some(
+                        "Staged crops were cleared because the page order changed.".to_string(),
+                    );
+                }
+                CommandOutcome::Ran
+            }
+            Err(error) => {
+                self.ui.notice = Some(error.user_message());
+                CommandOutcome::NothingToDo
+            }
+        }
+    }
+
+    /// Opens the selected pages as a new, unsaved document.
+    fn extract_selection(&mut self) -> CommandOutcome {
+        let extracted = {
+            let Some(tab) = self.tabs.active_tab() else {
+                return CommandOutcome::NothingToDo;
+            };
+            let uids = tab.selected_uids();
+            if uids.is_empty() {
+                return CommandOutcome::NothingToDo;
+            }
+            ops::extract_subset(tab.model(), &uids)
+        };
+        match extracted {
+            Ok(model) => {
+                if !self.pending_crops.is_empty() {
+                    self.pending_crops.clear();
+                    self.ui.notice = Some(
+                        "Staged crops were cleared because the pages were extracted.".to_string(),
+                    );
+                }
+                self.tabs.clear_all_selections();
+                self.tabs.open(model);
+                self.clear_transient_ui();
+                self.ui.mode = Mode::Pages;
+                CommandOutcome::Ran
+            }
+            Err(error) => {
+                self.ui.notice = Some(error.user_message());
+                CommandOutcome::NothingToDo
+            }
+        }
+    }
+
+    /// Runs a command, or refuses it with the reason its predicate gives.
+    ///
+    /// The availability check is here rather than at each call site, so the
+    /// keyboard, the palette and the toolbar cannot disagree about whether a
+    /// command is allowed — they all go through this function, and it asks the
+    /// registry before it does anything.
+    pub fn run(&mut self, id: CommandId, focus: Option<egui::Id>) -> CommandOutcome {
+        let availability = commands::spec(id).availability(&self.command_context());
+        if !availability.is_enabled() {
+            self.ui.notice = availability.message();
+            return CommandOutcome::Unavailable(availability);
+        }
+        self.ui.notice = None;
+
+        match id {
+            CommandId::Quit => return CommandOutcome::Quit,
+            CommandId::Open => {
+                self.ui.open_notice = None;
+                self.ui.open_modal(Modal::Open, focus);
+            }
+            CommandId::SelectText => self.request_text(),
+            CommandId::Search => self.open_find(focus),
+            CommandId::Print => self.open_print(focus),
+            CommandId::Preflight => self.open_preflight(focus),
+            CommandId::Compare => self.open_compare(focus),
+            CommandId::DocumentTools => self.open_document_tools(focus),
+            CommandId::Assistant => self.open_assistant(focus),
+            CommandId::Connections => self.open_connections(focus),
+            CommandId::Save | CommandId::SaveCopy => {
+                let copy = id == CommandId::SaveCopy;
+                self.open_save(copy, focus);
+            }
+            CommandId::CropPages => self.open_crop(focus),
+            CommandId::Annotate => self.open_annotate(focus),
+            CommandId::Overlay => self.open_overlay(focus),
+            CommandId::Tools => {
+                let kind = self.ui.tools.kind;
+                self.open_tools(kind, focus);
+            }
+            CommandId::Merge => self.open_tools(ToolKind::Merge, focus),
+            CommandId::Split => self.open_tools(ToolKind::Split, focus),
+            CommandId::Compress => self.open_tools(ToolKind::Compress, focus),
+            CommandId::Metadata => self.open_tools(ToolKind::Metadata, focus),
+            CommandId::Sanitise => self.open_tools(ToolKind::Sanitise, focus),
+            CommandId::ImportImage => self.open_import(focus),
+            CommandId::Capture => self.open_capture(focus),
+            CommandId::Scan => self.open_scan(focus),
+            CommandId::ExportText => {
+                self.open_export(libellus_core::export::job::ExportFormat::Txt, focus)
+            }
+            CommandId::ExportImage => {
+                self.open_export(libellus_core::export::job::ExportFormat::Png, focus)
+            }
+            CommandId::Comments => {
+                if self.ui.mode == Mode::Comments {
+                    self.ui.mode = Mode::Pages;
+                } else {
+                    // A mode that changes no visible surface is a dead control
+                    // when the inspector was hidden.
+                    self.ui.inspector_visible = true;
+                    self.ui.mode = Mode::Comments;
+                }
+            }
+            CommandId::Palette => self.ui.palette.open(focus),
+            CommandId::Shortcuts => self.ui.open_modal(Modal::Shortcuts, focus),
+            CommandId::Settings => self.ui.open_modal(Modal::Settings, focus),
+            CommandId::CloseTab => {
+                if let Some(id) = self.tabs.active() {
+                    self.close_tab(id);
+                }
+            }
+            CommandId::NextTab => {
+                self.tabs.cycle(1);
+                self.clear_transient_ui();
+            }
+            CommandId::PreviousTab => {
+                self.tabs.cycle(-1);
+                self.clear_transient_ui();
+            }
+            CommandId::Undo => match self.active_tab_mut() {
+                Some(tab) => {
+                    tab.undo();
+                }
+                None => return CommandOutcome::NothingToDo,
+            },
+            CommandId::Redo => match self.active_tab_mut() {
+                Some(tab) => {
+                    tab.redo();
+                }
+                None => return CommandOutcome::NothingToDo,
+            },
+            CommandId::Organize => {
+                self.ui.mode = Mode::Organize;
+            }
+            CommandId::Reading => self.leave_organize(),
+            CommandId::RotatePageClockwise => {
+                return self.apply_to_selection("rotate pages", false, |model, uids| {
+                    Ok(ops::rotate(model, uids, libellus_core::geom::Rotation::R90))
+                });
+            }
+            CommandId::RotatePageCounterClockwise => {
+                return self.apply_to_selection("rotate pages", false, |model, uids| {
+                    Ok(ops::rotate(model, uids, libellus_core::geom::Rotation::R270))
+                });
+            }
+            CommandId::DeletePages => {
+                return self.apply_to_selection("delete pages", true, |model, uids| {
+                    ops::delete(model, uids)
+                });
+            }
+            CommandId::DuplicatePages => {
+                return self.apply_to_selection("duplicate pages", true, |model, uids| {
+                    Ok(ops::duplicate(model, uids))
+                });
+            }
+            CommandId::ExtractPages => return self.extract_selection(),
+            CommandId::MovePagesLeft | CommandId::MovePagesRight => {
+                let target = {
+                    let Some(tab) = self.active_tab() else {
+                        return CommandOutcome::NothingToDo;
+                    };
+                    let positions: Vec<usize> = tab
+                        .model()
+                        .pages
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, page)| tab.is_selected(page.uid))
+                        .map(|(index, _)| index)
+                        .collect();
+                    if positions.is_empty() {
+                        return CommandOutcome::NothingToDo;
+                    }
+                    if id == CommandId::MovePagesLeft {
+                        positions[0].saturating_sub(1)
+                    } else {
+                        positions[positions.len() - 1].saturating_add(1)
+                    }
+                };
+                return self.apply_to_selection("move pages", true, |model, uids| {
+                    Ok(ops::move_pages(model, uids, target))
+                });
+            }
+            CommandId::ReversePages => {
+                return self.apply_to_selection("reverse pages", true, |model, uids| {
+                    Ok(ops::reverse(model, uids))
+                });
+            }
+            CommandId::ZoomIn => match self.active_tab_mut() {
+                Some(tab) => {
+                    let zoom = tab.zoom().next();
+                    tab.set_zoom(zoom);
+                }
+                None => return CommandOutcome::NothingToDo,
+            },
+            CommandId::ZoomOut => match self.active_tab_mut() {
+                Some(tab) => {
+                    let zoom = tab.zoom().previous();
+                    tab.set_zoom(zoom);
+                }
+                None => return CommandOutcome::NothingToDo,
+            },
+            CommandId::ZoomFitWidth => match self.active_tab_mut() {
+                Some(tab) => {
+                    let zoom = tab.zoom().reset();
+                    tab.set_zoom(zoom);
+                }
+                None => return CommandOutcome::NothingToDo,
+            },
+            CommandId::RotateViewClockwise => match self.active_tab_mut() {
+                Some(tab) => tab.rotate_view(libellus_core::geom::Rotation::R90),
+                None => return CommandOutcome::NothingToDo,
+            },
+            CommandId::RotateViewCounterClockwise => match self.active_tab_mut() {
+                Some(tab) => tab.rotate_view(libellus_core::geom::Rotation::R270),
+                None => return CommandOutcome::NothingToDo,
+            },
+            // Every remaining command is one whose surface is `pending` in the
+            // registry, so the availability check above has already refused it. The
+            // arm exists for exhaustiveness and the test below proves it is
+            // unreachable for an enabled command.
+            _ => return CommandOutcome::NothingToDo,
+        }
+
+        CommandOutcome::Ran
+    }
+}
+
+/// One optional text field: blank means absent, not an empty value.
+fn optional_field(text: &str) -> Option<String> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
+/// A 1-based page number from a document-tools field.
+fn tools_page(name: &str, text: &str) -> Result<u32, String> {
+    let page = text
+        .trim()
+        .parse::<u32>()
+        .map_err(|_| format!("{name} must be a whole positive number."))?;
+    if page == 0 {
+        return Err(format!("{name} is 1-based; page 0 does not exist."));
+    }
+    Ok(page)
+}
+
+/// One finite, normalised rectangle in unrotated page space.
+fn tools_rect(fields: &[String; 4]) -> Result<PdfRect, String> {
+    let mut values = [0.0f64; 4];
+    for (index, field) in fields.iter().enumerate() {
+        let value = field
+            .trim()
+            .parse::<f64>()
+            .map_err(|_| format!("Rectangle value {} must be a number.", index + 1))?;
+        if !value.is_finite() {
+            return Err(format!("Rectangle value {} must be finite.", index + 1));
+        }
+        values[index] = value;
+    }
+    let rect = PdfRect::new(values[0], values[1], values[2], values[3]);
+    if rect.llx > rect.urx || rect.lly > rect.ury {
+        return Err("A rectangle needs llx <= urx and lly <= ury.".to_string());
+    }
+    Ok(rect)
+}
+
+/// Flattens the read-only outline tree into indented lines for the dialog.
+fn flatten_outline(nodes: &[libellus_core::OutlineNode], depth: usize, out: &mut Vec<String>) {
+    for node in nodes {
+        let page = node
+            .page
+            .map(|page| format!("page {page}"))
+            .unwrap_or_else(|| "destination not read".to_string());
+        out.push(format!("{}{} — {}", "  ".repeat(depth), node.title, page));
+        flatten_outline(&node.children, depth.saturating_add(1), out);
+    }
+}
+
+/// Renders one core comparison report as the dialog's read-only text.
+///
+/// Core owns the fields and the meaning of `changed`; this only orders them for
+/// a person. The limitation sentence is not repeated here because the dialog
+/// prints it once under the report from `COMPARE_LIMITATION`.
+fn render_compare_report(report: &libellus_core::CompareReport) -> String {
+    let changed = report
+        .pages
+        .iter()
+        .filter(|page| page.changed)
+        .map(|page| page.page)
+        .collect::<Vec<_>>();
+    let mut lines = vec![
+        format!(
+            "First: {} page{}    Second: {} page{}",
+            report.first_count,
+            if report.first_count == 1 { "" } else { "s" },
+            report.second_count,
+            if report.second_count == 1 { "" } else { "s" },
+        ),
+        format!("Changed pages: {} of {}", changed.len(), report.pages.len()),
+    ];
+    if changed.is_empty() {
+        lines.push(
+            "No page differs. If you expected a change, check that both paths name the files you meant."
+                .to_string(),
+        );
+    }
+    for page in report.pages.iter().filter(|page| page.changed) {
+        lines.push(format!("Page {} — changed", page.page));
+        if page.size_mismatch {
+            lines.push("  page sizes differ".to_string());
+        }
+        for removed in &page.removed {
+            lines.push(format!("  removed: {removed}"));
+        }
+        for added in &page.added {
+            lines.push(format!("  added: {added}"));
+        }
+        match page.pixel_ratio {
+            Some(ratio) => lines.push(format!(
+                "  pixels: {} of {} differ ({:.2}%)",
+                page.pixel_differing,
+                page.pixel_total,
+                ratio * 100.0
+            )),
+            None => lines.push("  pixels: no matching page to compare".to_string()),
+        }
+    }
+    lines.join("\n")
+}
+
+/// Parses one required overlay number.
+fn overlay_number(name: &str, text: &str) -> Result<f64, String> {
+    let value = text
+        .trim()
+        .parse::<f64>()
+        .map_err(|_| format!("{name} must be a number."))?;
+    if !value.is_finite() {
+        return Err(format!("{name} must be a finite number."));
+    }
+    Ok(value)
+}
+
+fn optional_number(name: &str, text: &str) -> Result<Option<f64>, String> {
+    if text.trim().is_empty() {
+        return Ok(None);
+    }
+    overlay_number(name, text).map(Some)
+}
+
+fn overlay_u32(name: &str, text: &str) -> Result<u32, String> {
+    text.trim()
+        .parse::<u32>()
+        .map_err(|_| format!("{name} must be a whole number."))
+}
+
+fn overlay_u8(name: &str, text: &str) -> Result<u8, String> {
+    text.trim()
+        .parse::<u8>()
+        .map_err(|_| format!("{name} must be a whole number from 1 to 255."))
+}
+
+/// Turns three text fields into three optional slots. A blank slot is not an
+/// empty stamp: it produces no operator at all.
+fn slots(text: &[String; 3]) -> [Option<String>; 3] {
+    let mut out = [None, None, None];
+    for (slot, value) in out.iter_mut().zip(text.iter()) {
+        let value = value.trim();
+        if !value.is_empty() {
+            *slot = Some(value.to_string());
+        }
+    }
+    out
+}
+
+fn slots_use_date(header: &[String; 3], footer: &[String; 3]) -> bool {
+    header
+        .iter()
+        .chain(footer.iter())
+        .any(|slot| slot.contains("{date}"))
+}
+
+fn read_input_image(path: &str) -> Result<InputImage, String> {
+    let path = path.trim();
+    if path.is_empty() {
+        return Err("Choose an image file.".to_string());
+    }
+    let bytes = fs::read(path).map_err(|error| format!("The image could not be read: {error}"))?;
+    InputImage::from_bytes(bytes).map_err(|error| error.user_message())
+}
+
+/// Builds the six rectangle-backed marks from one rectangle.
+///
+/// A text mark takes quads from its line box; the writer still reads those quads,
+/// not this rectangle, so there is no second geometry to keep in step.
+fn rect_mark(
+    id: AnnotationId,
+    kind: MarkKind,
+    rect: PdfRect,
+    colour: Rgb,
+) -> Result<Annotation, String> {
+    let mut mark = match kind {
+        MarkKind::Note => Annotation::note(id, rect, annot::NoteIcon::Comment),
+        MarkKind::FreeText => {
+            Annotation::free_text(id, rect, annot::DEFAULT_FREE_TEXT_FONT_SIZE)
+        }
+        MarkKind::Highlight => {
+            Annotation::highlight(id, &[rect]).map_err(|error| error.user_message())?
+        }
+        MarkKind::Underline => {
+            Annotation::underline(id, &[rect]).map_err(|error| error.user_message())?
+        }
+        MarkKind::StrikeOut => {
+            Annotation::strikeout(id, &[rect]).map_err(|error| error.user_message())?
+        }
+        MarkKind::Ink => {
+            return Err("Ink needs a stroke, not a rectangle.".to_string());
+        }
+    };
+    mark.colour = colour;
+    Ok(mark)
+}
+
+/// The first Save a copy name beside `origin`.
+///
+/// The `_copy` suffix is a collision-avoidance measure, not a unique name:
+/// `CollisionPolicy::KeepBoth` still applies if the user leaves it in place and
+/// a file of that name already exists. Keeping this here means the dialog's
+/// seed and the writer's collision rule are two halves of one decision, not two
+/// independent namers.
+fn copy_destination(origin: &Path) -> PathBuf {
+    let stem = origin
+        .file_stem()
+        .map(|stem| stem.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "document".to_string());
+    let name = match origin.extension() {
+        Some(extension) if !extension.is_empty() => {
+            format!("{stem}_copy.{}", extension.to_string_lossy())
+        }
+        _ => format!("{stem}_copy.pdf"),
+    };
+    origin.with_file_name(name)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    use libellus_core::geom::Rotation;
+    use libellus_core::plan::{identity, DocumentModel};
+    use libellus_core::source::{SourceKey, SourceRef};
+
+    fn model(name: &str, pages: u32) -> DocumentModel {
+        let path = PathBuf::from(name);
+        let source = SourceRef::new(SourceKey::of_path(&path), path, pages);
+        identity(&[source])
+    }
+
+    fn state_with_a_document() -> AppState {
+        let mut state = AppState::new(Settings::default());
+        state.tabs.open(model("a.pdf", 3));
+        state
+    }
+
+    fn reason() -> RenderUnavailableReason {
+        RenderUnavailableReason::LibraryMissing {
+            searched: vec![PathBuf::from("vendor/pdfium/win-x64/pdfium.dll")],
+            hint: "Place the library in vendor/pdfium/win-x64/.".to_string(),
+        }
+    }
+
+    #[test]
+    fn the_screen_is_home_until_a_document_is_open() {
+        let state = AppState::new(Settings::default());
+        assert_eq!(state.screen(), Screen::Home);
+
+        let mut state = state_with_a_document();
+        assert_eq!(state.screen(), Screen::Workspace);
+
+        state.tabs.close_active();
+        assert_eq!(state.screen(), Screen::Home, "closing the last tab returns Home");
+    }
+
+    #[test]
+    fn an_unavailable_renderer_is_the_only_screen_even_with_a_document_open() {
+        let mut state = state_with_a_document();
+        state.apply_event(Event::RenderUnavailable { reason: reason() });
+        assert!(matches!(state.screen(), Screen::StartupError(_)));
+    }
+
+    #[test]
+    fn an_unbound_renderer_does_not_claim_the_library_is_missing() {
+        let state = state_with_a_document();
+        assert_eq!(state.render, RenderStatus::Unbound);
+        assert_eq!(state.screen(), Screen::Workspace);
+    }
+
+    #[test]
+    fn a_render_unavailable_event_reaches_the_screen() {
+        let mut state = state_with_a_document();
+        state.apply_event(Event::RenderUnavailable { reason: reason() });
+        match state.screen() {
+            Screen::StartupError(reason) => assert!(matches!(
+                reason,
+                RenderUnavailableReason::LibraryMissing { .. }
+            )),
+            other => panic!("expected the startup panel, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_missing_renderer_discovered_at_open_still_reaches_the_panel() {
+        let mut state = state_with_a_document();
+        state.apply_event(Event::OpenFailed {
+            code: ErrorCode::PdfiumMissing,
+            message: "The PDF renderer library was not found.".to_string(),
+            detail: None,
+        });
+        assert!(matches!(state.screen(), Screen::StartupError(_)));
+    }
+
+    #[test]
+    fn a_missing_ocr_pack_does_not_take_the_window_away() {
+        // The one narrowing of `native/docs/PLAN.md` T-33 acceptance 2, made
+        // because `native/docs/ARCHITECTURE.md` §10 gives this code an inline OCR
+        // message. A working editor must not be replaced by a panel over a language
+        // pack the user may never open.
+        let mut state = state_with_a_document();
+        state.apply_event(Event::OpenFailed {
+            code: ErrorCode::OcrModelMissing,
+            message: "The OCR models were not found at the configured path.".to_string(),
+            detail: None,
+        });
+        assert_eq!(state.screen(), Screen::Workspace);
+    }
+
+    #[test]
+    fn print_queues_one_imposed_copy_and_leaves_the_plan_alone() {
+        let mut state = state_with_a_document();
+        assert_eq!(state.run(CommandId::Print, None), CommandOutcome::Ran);
+        assert_eq!(state.ui.modal, Some(Modal::Print));
+
+        state.ui.print.output = "printed.pdf".to_string();
+        state.ui.print.pages = "1".to_string();
+        state.queue_print().expect("queue");
+
+        let commands = state.take_commands();
+        assert_eq!(commands.len(), 1);
+        match &commands[0] {
+            Command::Run {
+                job: JobKind::SaveWith { materialisation, mode, .. },
+                ..
+            } => {
+                assert_eq!(*mode, SaveMode::Copy);
+                assert!(materialisation.print.is_some());
+            }
+            other => panic!("expected one save job, got {other:?}"),
+        }
+        assert!(!state.active_tab().unwrap().dirty());
+    }
+
+    #[test]
+    fn preflight_opens_a_read_only_dialog() {
+        let mut state = state_with_a_document();
+        assert_eq!(state.run(CommandId::Preflight, None), CommandOutcome::Ran);
+        assert_eq!(state.ui.modal, Some(Modal::Preflight));
+        assert!(state.ui.preflight.report.is_empty());
+    }
+
+    #[test]
+    fn find_fans_out_per_source_and_drops_a_superseded_reply() {
+        let mut state = state_with_a_document();
+        state.ui.find.query = "revenue".to_string();
+        state.open_find(None);
+
+        let commands = state.take_commands();
+        assert_eq!(commands.len(), 1, "a one-source plan sends one search");
+        let generation = match &commands[0] {
+            Command::Search { generation, pages, .. } => {
+                assert_eq!(pages, &vec![0, 1, 2]);
+                *generation
+            }
+            other => panic!("expected a search, got {other:?}"),
+        };
+
+        let rect = libellus_core::PdfRect::new(1.0, 2.0, 3.0, 4.0);
+        state.apply_event(Event::SearchHits {
+            generation,
+            index: 1,
+            hits: vec![libellus_core::Hit {
+                rect,
+                snippet: "revenue rose".to_string(),
+                range: libellus_core::HitRange { start: 0, end: 7 },
+            }],
+        });
+        assert_eq!(state.ui.find.hits.len(), 1);
+        assert_eq!(state.ui.find.hits[0].page, 1);
+
+        state.apply_event(Event::SearchDone {
+            generation: generation.wrapping_sub(1),
+            scanned: 3,
+            cancelled: false,
+        });
+        assert!(
+            state.ui.find.scanning,
+            "a reply to an older query cannot finish the new one"
+        );
+
+        state.apply_event(Event::SearchDone {
+            generation,
+            scanned: 3,
+            cancelled: false,
+        });
+        assert!(!state.ui.find.scanning);
+        assert!(state.ui.find.status.contains("1 result"));
+    }
+
+    #[test]
+    fn escape_closes_the_find_bar_before_any_other_layer() {
+        let mut state = state_with_a_document();
+        let invoker = egui::Id::new("toolbar-find");
+        state.run(CommandId::Search, Some(invoker));
+        assert!(state.ui.find.open);
+        assert!(matches!(state.escape(), EscapeOutcome::Consumed(Some(id)) if id == invoker));
+        assert!(!state.ui.find.open);
+    }
+
+    #[test]
+    fn an_empty_find_query_queues_no_work() {
+        let mut state = state_with_a_document();
+        state.open_find(None);
+        assert!(state.take_commands().is_empty());
+        assert!(!state.ui.find.scanning);
+    }
+
+    #[test]
+    fn running_a_pending_command_refuses_it_and_changes_nothing() {
+        let mut state = state_with_a_document();
+        let before = state.tabs.len();
+
+        let outcome = state.run(CommandId::Print, None);
+        assert!(matches!(outcome, CommandOutcome::Unavailable(_)));
+        assert_eq!(state.tabs.len(), before);
+        assert!(!state.tabs.active_tab().unwrap().dirty());
+    }
+
+    #[test]
+    fn undo_steps_back_one_edit_in_the_active_tab() {
+        let mut state = state_with_a_document();
+        let uid = state.tabs.active_tab().unwrap().model().pages[0].uid;
+        state
+            .tabs
+            .active_tab_mut()
+            .unwrap()
+            .session_mut()
+            .commit_infallible("rotate", |current| {
+                ops::rotate(current, &[uid], Rotation::R90)
+            })
+            .expect("commit");
+        assert!(state.tabs.active_tab().unwrap().dirty());
+
+        assert_eq!(state.run(CommandId::Undo, None), CommandOutcome::Ran);
+        assert_eq!(
+            state.tabs.active_tab().unwrap().model().pages[0].rotation,
+            Rotation::R0
+        );
+        assert!(!state.tabs.active_tab().unwrap().dirty());
+    }
+
+    #[test]
+    fn closing_the_last_tab_through_the_registry_returns_to_home() {
+        let mut state = state_with_a_document();
+        assert_eq!(state.run(CommandId::CloseTab, None), CommandOutcome::Ran);
+        assert!(state.tabs.is_empty());
+        assert_eq!(state.screen(), Screen::Home);
+    }
+
+    #[test]
+    fn quit_is_an_outcome_rather_than_a_side_effect() {
+        // `AppState` does not own a window, so the only thing it can do about Quit
+        // is say so. `app.rs` is what turns this into a viewport command.
+        let mut state = AppState::new(Settings::default());
+        assert_eq!(state.run(CommandId::Quit, None), CommandOutcome::Quit);
+    }
+
+    #[test]
+    fn every_enabled_command_has_a_handler() {
+        for command in commands::all() {
+            let mut state = state_with_a_document();
+            if !command
+                .availability(&state.command_context())
+                .is_enabled()
+            {
+                continue;
+            }
+            assert_ne!(
+                state.run(command.id, None),
+                CommandOutcome::NothingToDo,
+                "{:?} is enabled but has no handler",
+                command.id
+            );
+        }
+    }
+
+    #[test]
+    fn selection_is_per_tab_and_reported_to_the_registry() {
+        let mut state = state_with_a_document();
+        let uid = state.tabs.active_tab().unwrap().model().pages[0].uid;
+        assert!(!state.command_context().has_page_selection);
+        state.tabs.active_tab_mut().unwrap().select_only(uid);
+        assert!(state.command_context().has_page_selection);
+
+        let other = state.tabs.open(model("b.pdf", 2));
+        assert!(
+            !state.tabs.get(other).unwrap().has_selection(),
+            "a selection belongs to the document it was made in"
+        );
+        state.tabs.activate(state.tabs.iter().next().unwrap().id());
+        assert!(state.command_context().has_page_selection);
+    }
+
+    #[test]
+    fn page_commands_run_on_a_selected_page() {
+        for id in [
+            CommandId::RotatePageClockwise,
+            CommandId::RotatePageCounterClockwise,
+            CommandId::DuplicatePages,
+            CommandId::MovePagesLeft,
+            CommandId::MovePagesRight,
+            CommandId::ReversePages,
+            CommandId::DeletePages,
+            CommandId::ExtractPages,
+        ] {
+            let mut state = state_with_a_document();
+            let uid = state.tabs.active_tab().unwrap().model().pages[1].uid;
+            state.tabs.active_tab_mut().unwrap().select_only(uid);
+            assert_eq!(
+                state.run(id, None),
+                CommandOutcome::Ran,
+                "{id:?} had a selection and still did nothing"
+            );
+        }
+    }
+
+    #[test]
+    fn escape_dismisses_the_palette_before_the_modal() {
+        let mut state = state_with_a_document();
+        let invoker = egui::Id::new("toolbar");
+        state.run(CommandId::Shortcuts, Some(invoker));
+        state.run(CommandId::Palette, Some(invoker));
+
+        // Palette first, and it returns the control that opened it.
+        assert_eq!(
+            state.escape(),
+            EscapeOutcome::Consumed(Some(invoker)),
+            "the palette is the top layer"
+        );
+        assert!(state.ui.modal.is_some(), "the modal is still up");
+        assert_eq!(state.escape(), EscapeOutcome::Consumed(Some(invoker)));
+        assert!(state.ui.modal.is_none());
+        assert_eq!(state.escape(), EscapeOutcome::Nothing);
+    }
+
+    #[test]
+    fn escape_leaves_pages_mode_last_and_clears_the_page_selection() {
+        let mut state = state_with_a_document();
+        let uid = state.tabs.active_tab().unwrap().model().pages[0].uid;
+        state.tabs.active_tab_mut().unwrap().select_only(uid);
+        state.ui.mode = Mode::Organize;
+
+        assert_eq!(state.escape(), EscapeOutcome::Consumed(None));
+        assert_eq!(state.ui.mode, Mode::Pages);
+        assert!(!state.command_context().has_page_selection);
+    }
+
+    #[test]
+    fn a_keystroke_for_a_disabled_command_reports_its_reason() {
+        let state = AppState::new(Settings::default());
+        let availability = commands::spec(CommandId::ZoomIn).availability(&state.command_context());
+        assert_eq!(
+            availability.reason(),
+            Some("Open a document first."),
+            "with no document the reason is the one the user can act on"
+        );
+    }
+
+    #[test]
+    fn a_copy_name_keeps_the_extension_and_the_original() {
+        let origin = PathBuf::from("C:\\Work\\report.pdf");
+        assert_eq!(
+            copy_destination(&origin),
+            PathBuf::from("C:\\Work\\report_copy.pdf")
+        );
+    }
+
+    #[test]
+    fn save_without_an_origin_opens_as_a_copy() {
+        let mut state = state_with_a_document();
+        assert_eq!(state.run(CommandId::Save, None), CommandOutcome::Ran);
+        assert_eq!(state.ui.modal, Some(Modal::Save));
+        assert!(
+            state.ui.save_copy,
+            "there is no file this tab could write back to"
+        );
+        assert_eq!(state.ui.save_policy, CollisionPolicy::KeepBoth);
+    }
+
+    #[test]
+    fn a_successful_write_back_adopts_the_written_path_and_goes_clean() {
+        let mut state = state_with_a_document();
+        state
+            .tabs
+            .active_tab_mut()
+            .unwrap()
+            .set_origin(PathBuf::from("a.pdf"));
+        assert_eq!(state.run(CommandId::Save, None), CommandOutcome::Ran);
+        assert!(!state.ui.save_copy);
+        assert_eq!(state.ui.save_path, "a.pdf");
+
+        let uid = state.tabs.active_tab().unwrap().model().pages[0].uid;
+        state
+            .tabs
+            .active_tab_mut()
+            .unwrap()
+            .session_mut()
+            .commit_infallible("rotate", |current| {
+                ops::rotate(current, &[uid], Rotation::R90)
+            })
+            .expect("commit");
+
+        state
+            .queue_save(
+                Path::new("b.pdf"),
+                CollisionPolicy::Replace,
+                false,
+            )
+            .expect("queue");
+        let job = state.job.as_ref().unwrap().id;
+        state.apply_event(Event::JobDone {
+            job,
+            ok: true,
+            code: None,
+            message: None,
+            payload: Some(libellus_core::JobPayload {
+                path: Some(PathBuf::from("b.pdf")),
+                bytes: None,
+                pages: None,
+            }),
+        });
+
+        let tab = state.tabs.active_tab().unwrap();
+        assert_eq!(tab.origin(), Some(Path::new("b.pdf")));
+        assert!(!tab.dirty());
+        assert!(state.job.is_none());
+        assert_eq!(
+            state.prefs.last_save_dir, None,
+            "a bare filename has no folder to remember"
+        );
+    }
+
+    #[test]
+    fn a_job_deletes_the_scratch_png_it_read_even_when_it_fails() {
+        // The captured file is seeded here rather than made through an OS
+        // utility: the rule under test is ownership at JobDone, not capture.
+        let mut state = AppState::new(Settings::default());
+        let scratch = libellus_core::scratch_png("libellus-test");
+        fs::write(&scratch, b"a scratch png").expect("write");
+        let job = libellus_core::JobId::next();
+        state.job = Some(RunningJob {
+            id: job,
+            cancel: CancelToken::new(),
+            tab: None,
+            write_back: false,
+        });
+        state.scratch_pngs.insert(job, scratch.clone());
+        assert!(scratch.exists());
+
+        state.apply_event(Event::JobDone {
+            job,
+            ok: false,
+            code: Some(ErrorCode::Io),
+            message: Some("The destination was locked.".to_string()),
+            payload: None,
+        });
+        assert!(!scratch.exists(), "a failed job must not leak a page image");
+        assert!(state.scratch_pngs.is_empty());
+        assert!(state.job.is_none());
+    }
+
+    #[test]
+    fn one_dpi_rule_serves_every_pixel_input() {
+        assert_eq!(AppState::parse_dpi(" 150 "), Ok(150));
+        assert!(AppState::parse_dpi("not a number").is_err());
+        let below = (libellus_core::limits::EXPORT_DPI_MIN - 1).to_string();
+        assert!(AppState::parse_dpi(&below).is_err());
+    }
+
+    #[test]
+    fn a_structural_page_edit_drops_staged_crops() {
+        let mut state = state_with_a_document();
+        state.stage_crop(&[1], CropRequest::WholePage);
+        let uid = state.tabs.active_tab().unwrap().model().pages[1].uid;
+        state.tabs.active_tab_mut().unwrap().select_only(uid);
+
+        assert_eq!(state.run(CommandId::DeletePages, None), CommandOutcome::Ran);
+        assert_eq!(state.staged_crop_count(), 0);
+        assert_eq!(
+            state.ui.notice.as_deref(),
+            Some("Staged crops were cleared because the page order changed.")
+        );
+    }
+
+    #[test]
+    fn a_failed_save_keeps_the_staged_crop_for_the_next_attempt() {
+        let mut state = state_with_a_document();
+        state.stage_crop(&[0], CropRequest::WholePage);
+        state
+            .queue_save(Path::new("out.pdf"), CollisionPolicy::Replace, true)
+            .expect("queue");
+        let job = state.job.as_ref().unwrap().id;
+
+        state.apply_event(Event::JobDone {
+            job,
+            ok: false,
+            code: Some(ErrorCode::Io),
+            message: Some("The destination was locked.".to_string()),
+            payload: None,
+        });
+
+        assert_eq!(state.staged_crop_count(), 1);
+        assert!(state.job.is_none());
+        assert_eq!(state.ui.notice.as_deref(), Some("The destination was locked."));
+    }
+
+    fn stage_one_mark(state: &mut AppState) -> String {
+        state.ui.annotate_pages = "1".to_string();
+        state.ui.annotate_centre = false;
+        state.ui.annotate_rect = [
+            "10".to_string(),
+            "10".to_string(),
+            "30".to_string(),
+            "30".to_string(),
+        ];
+        assert_eq!(state.stage_annotation().expect("stage"), 1);
+        state.active_tab().unwrap().comments()[0].nm.clone()
+    }
+
+    #[test]
+    fn a_staged_mark_reaches_the_single_write_path() {
+        let mut state = state_with_a_document();
+        let nm = stage_one_mark(&mut state);
+
+        let tab = state.active_tab().unwrap();
+        assert!(tab.dirty());
+        assert_eq!(tab.annotations().len(), 1);
+        assert_eq!(tab.comments().len(), 1);
+        assert_eq!(tab.model().annots.values().flatten().count(), 1);
+
+        state
+            .queue_save(Path::new("out.pdf"), CollisionPolicy::Replace, true)
+            .expect("queue");
+        let commands = state.take_commands();
+        let Command::Run {
+            job: JobKind::SaveWith { materialisation, .. },
+            ..
+        } = &commands[0]
+        else {
+            panic!("the save did not carry a materialisation");
+        };
+        assert_eq!(materialisation.annotations.len(), 1);
+        assert!(materialisation.removed_annots.is_empty());
+        assert_eq!(
+            materialisation.annotations.iter().next().unwrap().id.nm(),
+            nm
+        );
+    }
+
+    #[test]
+    fn deleting_a_mark_asks_the_writer_to_remove_it_from_the_source() {
+        let mut state = state_with_a_document();
+        let nm = stage_one_mark(&mut state);
+        let serial = annot::parse_nm(&nm).unwrap();
+
+        state.delete_annotation(&nm).expect("delete");
+        assert_eq!(
+            state
+                .active_tab()
+                .unwrap()
+                .model()
+                .annots
+                .values()
+                .flatten()
+                .count(),
+            0
+        );
+        assert!(state.annotation_pending_removal(&nm));
+
+        state
+            .queue_save(Path::new("out.pdf"), CollisionPolicy::Replace, true)
+            .expect("queue");
+        let commands = state.take_commands();
+        let Command::Run {
+            job: JobKind::SaveWith { materialisation, .. },
+            ..
+        } = &commands[0]
+        else {
+            panic!("the save did not carry a materialisation");
+        };
+        assert!(materialisation
+            .removed_annots
+            .contains(&AnnotationId(serial)));
+    }
+
+    #[test]
+    fn resolving_a_comment_updates_the_mark_and_its_row() {
+        let mut state = state_with_a_document();
+        let nm = stage_one_mark(&mut state);
+
+        assert!(state.toggle_comment_resolved(&nm));
+        let tab = state.active_tab().unwrap();
+        let serial = annot::parse_nm(&nm).unwrap();
+        assert!(tab.annotations().get(AnnotationId(serial)).unwrap().resolved);
+        assert!(tab.comments()[0].resolved);
+    }
+
+    #[test]
+    fn editing_a_comment_updates_the_mark_and_the_panel_row() {
+        let mut state = state_with_a_document();
+        let nm = stage_one_mark(&mut state);
+        state
+            .edit_annotation_text(&nm, "Editor".to_string(), "Corrected text".to_string())
+            .expect("edit");
+
+        let tab = state.active_tab().unwrap();
+        let serial = annot::parse_nm(&nm).unwrap();
+        let mark = tab.annotations().get(AnnotationId(serial)).unwrap();
+        assert_eq!(mark.author, "Editor");
+        assert_eq!(mark.contents, "Corrected text");
+        assert_eq!(tab.comments()[0].author, "Editor");
+        assert_eq!(tab.comments()[0].body, "Corrected text");
+    }
+
+    #[test]
+    fn a_drag_mark_uses_the_page_transform_for_its_rectangle() {
+        use libellus_core::annot::AnnotKind;
+        use libellus_core::geom::Rotation;
+
+        let mut state = state_with_a_document();
+        state.ui.annotate_kind = MarkKind::Highlight;
+        state.ui.annotate_centre = false;
+        let transform = PageTransform::new(Rotation::R90, 200.0, 100.0);
+        let area = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(100.0, 200.0));
+        let uid = state.active_tab().unwrap().model().pages[0].uid;
+
+        state.capture_mark_point(uid, area, transform, egui::pos2(0.0, 0.0));
+        state.capture_mark_point(uid, area, transform, egui::pos2(100.0, 200.0));
+        state.finish_mark_capture(transform).expect("capture");
+
+        let tab = state.active_tab().unwrap();
+        let mark = tab.annotations().iter().next().expect("mark");
+        assert!(matches!(mark.kind, AnnotKind::Highlight { .. }));
+        assert_eq!(mark.rect, transform.rect_to_pdf(0.0, 0.0, 100.0, 200.0));
+        assert_eq!(tab.model().annots.values().flatten().count(), 1);
+    }
+
+    #[test]
+    fn an_ink_drag_keeps_the_points_in_the_written_stroke() {
+        use libellus_core::annot::AnnotKind;
+        use libellus_core::geom::Rotation;
+
+        let mut state = state_with_a_document();
+        state.ui.annotate_kind = MarkKind::Ink;
+        let transform = PageTransform::new(Rotation::R0, 200.0, 100.0);
+        let area = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(200.0, 100.0));
+        let uid = state.active_tab().unwrap().model().pages[0].uid;
+
+        state.capture_mark_point(uid, area, transform, egui::pos2(10.0, 10.0));
+        state.capture_mark_point(uid, area, transform, egui::pos2(30.0, 40.0));
+        state.finish_mark_capture(transform).expect("ink");
+
+        let mark = state.active_tab().unwrap().annotations().iter().next().unwrap();
+        let AnnotKind::Ink { strokes } = &mark.kind else {
+            panic!("an ink drag wrote a different subtype");
+        };
+        assert_eq!(strokes.len(), 1);
+        assert_eq!(strokes[0].points.len(), 2);
+        assert_eq!(strokes[0].points[0], transform.to_pdf(10.0, 10.0));
+        assert_eq!(strokes[0].points[1], transform.to_pdf(30.0, 40.0));
+    }
+
+    #[test]
+    fn a_staged_overlay_is_one_undo_step_and_undo_hides_it() {
+        let mut state = state_with_a_document();
+        state.ui.overlay.kind = OverlayKind::Text;
+        state.ui.overlay.text = "DRAFT".to_string();
+
+        assert_eq!(state.stage_overlay().expect("stage"), 1);
+        assert_eq!(state.active_tab().unwrap().staged_mark_count(), 1);
+        assert!(state.active_tab().unwrap().dirty());
+
+        assert_eq!(state.run(CommandId::Undo, None), CommandOutcome::Ran);
+        assert_eq!(state.active_tab().unwrap().staged_mark_count(), 0);
+
+        assert_eq!(state.run(CommandId::Redo, None), CommandOutcome::Ran);
+        assert_eq!(state.active_tab().unwrap().staged_mark_count(), 1);
+    }
+
+    #[test]
+    fn a_bates_submission_advances_the_one_shared_counter() {
+        use libellus_core::overlay::OverlayContent;
+
+        let mut state = state_with_a_document();
+        state.ui.overlay.kind = OverlayKind::Bates;
+        state.ui.overlay.pages = "1-3".to_string();
+        state.ui.overlay.bates_width = "4".to_string();
+        state.ui.overlay.bates_start = "7".to_string();
+
+        assert_eq!(state.stage_overlay().expect("stage"), 1);
+        assert_eq!(state.ui.overlay.bates_start, "10");
+        let staged = state.active_tab().unwrap().staged_marks();
+        let OverlayContent::Number(number) = &staged.overlays[0].content else {
+            panic!("a Bates batch wrote a different overlay kind");
+        };
+        assert_eq!(number.start_at, 7);
+        assert_eq!(number.format, "{page:4}");
+    }
+
+    #[test]
+    fn a_save_carries_the_staged_baked_marks_through_the_single_write_path() {
+        let mut state = state_with_a_document();
+        state.ui.overlay.kind = OverlayKind::Text;
+        state.ui.overlay.text = "CONFIDENTIAL".to_string();
+        state.stage_overlay().expect("stage");
+
+        state
+            .queue_save(Path::new("out.pdf"), CollisionPolicy::Replace, true)
+            .expect("queue");
+        let commands = state.take_commands();
+        let Command::Run {
+            job: JobKind::SaveWith { materialisation, .. },
+            ..
+        } = &commands[0]
+        else {
+            panic!("the save did not carry a materialisation");
+        };
+        assert_eq!(materialisation.overlays.len(), 1);
+        assert!(!materialisation.date.is_empty());
+    }
+
+    #[test]
+    fn a_split_job_carries_one_segment_per_range() {
+        let mut state = state_with_a_document();
+        state.ui.tools.split_ranges = "1-2,3".to_string();
+        state.ui.tools.split_dir = "split-out".to_string();
+        state.queue_split().expect("queue split");
+
+        let commands = state.take_commands();
+        let Command::Run {
+            job: JobKind::SplitToDir { segments, .. },
+            ..
+        } = &commands[0]
+        else {
+            panic!("the split did not become a split job");
+        };
+        assert_eq!(segments.len(), 2);
+        assert_eq!((segments[0].first, segments[0].last), (1, 2));
+        assert_eq!((segments[1].first, segments[1].last), (3, 3));
+        assert!(segments[0].filename.ends_with(".pdf"));
+    }
+
+    #[test]
+    fn a_compression_tool_writes_through_the_shared_save_job() {
+        let mut state = state_with_a_document();
+        state.ui.tools.compress_preset = "archive".to_string();
+        state.ui.tools.compress_output = "archive.pdf".to_string();
+        state.queue_compress().expect("queue compress");
+
+        let commands = state.take_commands();
+        let Command::Run {
+            job: JobKind::SaveWith { materialisation, .. },
+            ..
+        } = &commands[0]
+        else {
+            panic!("compression used a second write path");
+        };
+        assert_eq!(
+            materialisation.compress.as_ref().map(|spec| spec.preset),
+            Some(libellus_core::compress::CompressPreset::Archive)
+        );
+    }
+
+    #[test]
+    fn a_metadata_job_leaves_untouched_fields_absent_from_the_draft() {
+        let mut state = state_with_a_document();
+        state.ui.tools.metadata_original = [
+            "Old title".to_string(),
+            "Old author".to_string(),
+            String::new(),
+            String::new(),
+            String::new(),
+        ];
+        state.ui.tools.metadata_value = [
+            "New title".to_string(),
+            "Old author".to_string(),
+            String::new(),
+            String::new(),
+            String::new(),
+        ];
+        state.ui.tools.metadata_output = "metadata.pdf".to_string();
+        state.queue_metadata().expect("queue metadata");
+
+        assert_eq!(
+            state.active_tab().unwrap().model().metadata.title.as_deref(),
+            Some("New title")
+        );
+        assert_eq!(
+            state.active_tab().unwrap().model().metadata.author,
+            None,
+            "a field the user did not edit must not be written"
+        );
+
+        let commands = state.take_commands();
+        assert!(matches!(
+            &commands[0],
+            Command::Run {
+                job: JobKind::SaveWith { .. },
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn an_unchanged_metadata_form_queues_nothing() {
+        let mut state = state_with_a_document();
+        state.ui.tools.metadata_original = [
+            "Same".to_string(),
+            String::new(),
+            String::new(),
+            String::new(),
+            String::new(),
+        ];
+        state.ui.tools.metadata_value = state.ui.tools.metadata_original.clone();
+        state.ui.tools.metadata_output = "metadata.pdf".to_string();
+        assert_eq!(
+            state.queue_metadata().err().as_deref(),
+            Some("Change at least one metadata field before queuing the edit.")
+        );
+        assert!(!state.active_tab().unwrap().dirty());
+        assert!(state.take_commands().is_empty());
+    }
+
+    #[test]
+    fn a_sanitise_job_carries_the_selected_hazards() {
+        let mut state = state_with_a_document();
+        state.ui.tools.sanitise_metadata = false;
+        state.ui.tools.sanitise_output = "clean.pdf".to_string();
+        state.queue_sanitise().expect("queue sanitise");
+
+        let commands = state.take_commands();
+        let Command::Run {
+            job: JobKind::SaveWith { materialisation, .. },
+            ..
+        } = &commands[0]
+        else {
+            panic!("sanitising used a second write path");
+        };
+        let spec = materialisation.sanitise.expect("sanitise spec");
+        assert!(!spec.metadata);
+        assert!(spec.scripts);
+        assert!(spec.hidden_layers);
+        assert!(spec.embedded_files);
+    }
+
+    #[test]
+    fn each_tool_command_opens_its_own_form() {
+        for (id, kind) in [
+            (CommandId::Merge, ToolKind::Merge),
+            (CommandId::Split, ToolKind::Split),
+            (CommandId::Compress, ToolKind::Compress),
+            (CommandId::Metadata, ToolKind::Metadata),
+            (CommandId::Sanitise, ToolKind::Sanitise),
+        ] {
+            let mut state = state_with_a_document();
+            assert_eq!(state.run(id, None), CommandOutcome::Ran, "{id:?}");
+            assert_eq!(state.ui.modal, Some(Modal::Tools), "{id:?}");
+            assert_eq!(state.ui.tools.kind, kind, "{id:?}");
+        }
+    }
+
+    #[test]
+    fn import_and_export_commands_open_their_dialogs() {
+        let mut state = state_with_a_document();
+        assert_eq!(state.run(CommandId::ImportImage, None), CommandOutcome::Ran);
+        assert_eq!(state.ui.modal, Some(Modal::Import));
+
+        assert_eq!(state.run(CommandId::ExportText, None), CommandOutcome::Ran);
+        assert_eq!(state.ui.modal, Some(Modal::Export));
+        assert_eq!(state.ui.export.format, "txt");
+
+        assert_eq!(state.run(CommandId::ExportImage, None), CommandOutcome::Ran);
+        assert_eq!(state.ui.export.format, "png");
+    }
+
+    #[test]
+    fn a_text_export_queues_one_render_command_with_the_chosen_pages() {
+        let mut state = state_with_a_document();
+        state.ui.export.format = "txt".to_string();
+        state.ui.export.pages = "2".to_string();
+        state.ui.export.output = "out.txt".to_string();
+        state.queue_export().expect("queue export");
+
+        let commands = state.take_commands();
+        let Command::Export { spec, .. } = &commands[0] else {
+            panic!("the export did not go to the render worker");
+        };
+        assert_eq!(spec.format, ExportFormat::Txt);
+        assert_eq!(spec.pages.len(), 1);
+        assert_eq!(spec.pages[0].index, 1);
+        assert_eq!(spec.destination, PathBuf::from("out.txt"));
+    }
+
+    #[test]
+    fn a_prepared_export_is_forwarded_to_the_job_writer() {
+        let mut state = state_with_a_document();
+        state.ui.export.format = "tiff".to_string();
+        state.ui.export.output = "out.tiff".to_string();
+        state.queue_export().expect("queue export");
+        let commands = state.take_commands();
+        let Command::Export { id, .. } = &commands[0] else {
+            panic!("the export did not go to the render worker");
+        };
+        let id = *id;
+
+        let files = std::sync::Arc::new(vec![libellus_core::export::job::ExportFile {
+            path: PathBuf::from("out.tiff"),
+            bytes: vec![1, 2, 3],
+            policy: CollisionPolicy::KeepBoth,
+        }]);
+        state.apply_event(Event::ExportPrepared {
+            job: id,
+            files,
+            pages: 1,
+            note: None,
+        });
+
+        let commands = state.take_commands();
+        let Command::Run {
+            id: write_id,
+            job: JobKind::WriteExport { files, .. },
+            ..
+        } = &commands[0]
+        else {
+            panic!("the prepared bytes were not sent to the job worker");
+        };
+        assert_eq!(*write_id, id);
+        assert_eq!(files.len(), 1);
+    }
+
+    fn an_unchanged_page() -> libellus_core::ComparePage {
+        libellus_core::ComparePage {
+            page: 1,
+            changed: false,
+            text_changed: false,
+            removed: Vec::new(),
+            added: Vec::new(),
+            pixel_ratio: Some(0.0),
+            pixel_differing: 0,
+            pixel_total: 100,
+            size_mismatch: false,
+        }
+    }
+
+    #[test]
+    fn compare_opens_from_a_window_with_no_document() {
+        let mut state = AppState::new(Settings::default());
+        assert_eq!(state.run(CommandId::Compare, None), CommandOutcome::Ran);
+        assert_eq!(state.ui.modal, Some(Modal::Compare));
+    }
+
+    #[test]
+    fn a_no_change_report_says_what_to_check() {
+        let report = libellus_core::CompareReport {
+            first_count: 1,
+            second_count: 1,
+            pages: vec![an_unchanged_page()],
+            limitation: libellus_core::COMPARE_LIMITATION,
+        };
+        let text = render_compare_report(&report);
+        assert!(text.contains("Changed pages: 0 of 1"));
+        assert!(text.contains("check that both paths name the files you meant"));
+    }
+
+    #[test]
+    fn a_compare_report_fills_the_dialog_without_taking_the_job_slot() {
+        let mut state = state_with_a_document();
+        let id = libellus_core::JobId::next();
+        state.compare_job = Some(id);
+        state.job = Some(RunningJob {
+            id,
+            cancel: CancelToken::new(),
+            tab: None,
+            write_back: false,
+        });
+        let mut changed = an_unchanged_page();
+        changed.page = 2;
+        changed.changed = true;
+        changed.text_changed = true;
+        changed.removed = vec!["old line".to_string()];
+        changed.added = vec!["new line".to_string()];
+        changed.pixel_ratio = Some(0.25);
+        changed.pixel_differing = 25;
+        let report = libellus_core::CompareReport {
+            first_count: 2,
+            second_count: 2,
+            pages: vec![an_unchanged_page(), changed],
+            limitation: libellus_core::COMPARE_LIMITATION,
+        };
+
+        state.apply_event(Event::ComparePrepared {
+            job: id,
+            report: std::sync::Arc::new(report),
+        });
+
+        let text = &state.ui.compare.report;
+        assert!(text.contains("First: 2 pages"));
+        assert!(text.contains("Changed pages: 1 of 2"));
+        assert!(text.contains("removed: old line"));
+        assert!(text.contains("added: new line"));
+        assert!(text.contains("25.00%"));
+        assert!(state.job.is_some(), "JobDone still owns the terminal event");
+    }
+
+    #[test]
+    fn a_failed_compare_puts_the_reason_in_its_dialog() {
+        let mut state = state_with_a_document();
+        let id = libellus_core::JobId::next();
+        state.compare_job = Some(id);
+        state.job = Some(RunningJob {
+            id,
+            cancel: CancelToken::new(),
+            tab: None,
+            write_back: false,
+        });
+
+        state.apply_event(Event::JobDone {
+            job: id,
+            ok: false,
+            code: None,
+            message: Some("One of the files is not a readable PDF.".to_string()),
+            payload: None,
+        });
+
+        assert_eq!(
+            state.ui.compare.notice.as_deref(),
+            Some("One of the files is not a readable PDF.")
+        );
+        assert!(state.job.is_none());
+        assert_eq!(state.compare_job, None);
+    }
+
+    #[test]
+    fn tools_page_is_one_based_and_rects_are_normalised_by_refusal() {
+        assert_eq!(tools_page("Page", "3").expect("page"), 3);
+        assert!(tools_page("Page", "0").is_err());
+        assert!(tools_page("Page", "x").is_err());
+
+        let good = ["1".to_string(), "2".to_string(), "30".to_string(), "40".to_string()];
+        let rect = tools_rect(&good).expect("rectangle");
+        assert_eq!((rect.llx, rect.lly, rect.urx, rect.ury), (1.0, 2.0, 30.0, 40.0));
+        let inverted = ["30".to_string(), "2".to_string(), "1".to_string(), "40".to_string()];
+        assert!(tools_rect(&inverted).is_err());
+    }
+
+    #[test]
+    fn document_tool_stages_reach_the_single_write_materialisation() {
+        let mut state = state_with_a_document();
+        state.ui.document_tools.layer_name = "Watermark".to_string();
+        state.stage_layer(false).expect("layer");
+        state.ui.document_tools.bookmark_title = "Start".to_string();
+        state.ui.document_tools.bookmark_page = "2".to_string();
+        state.stage_bookmark_add().expect("bookmark");
+        state.ui.document_tools.link_target_kind = "uri".to_string();
+        state.ui.document_tools.link_target = "https://example.test".to_string();
+        state.stage_link().expect("link");
+        state.ui.document_tools.field_name = "Name".to_string();
+        state.ui.document_tools.field_value = "Ada".to_string();
+        state.stage_field_fill().expect("field fill");
+        state.stage_redaction().expect("redaction");
+
+        assert_eq!(state.staged_document_edit_count(), 5);
+        let tab = state.tabs.active_tab().expect("tab");
+        let materialisation = AppState::tab_materialisation(
+            tab,
+            &state.pending_crops,
+            &state.pending_edits,
+        );
+        assert_eq!(materialisation.layers.changes.len(), 1);
+        assert!(!materialisation.layers.changes[0].visible);
+        assert_eq!(materialisation.bookmark_edits.len(), 1);
+        assert_eq!(materialisation.links.len(), 1);
+        assert_eq!(materialisation.form_fills.len(), 1);
+        assert_eq!(materialisation.redactions.len(), 1);
+    }
+
+    #[test]
+    fn a_successful_write_back_clears_staged_document_edits() {
+        let mut state = state_with_a_document();
+        state.ui.document_tools.bookmark_title = "Start".to_string();
+        state.ui.document_tools.bookmark_page = "1".to_string();
+        state.stage_bookmark_add().expect("bookmark");
+        state
+            .queue_save(Path::new("saved.pdf"), CollisionPolicy::Replace, false)
+            .expect("queue");
+        let job = state.job.as_ref().expect("job").id;
+
+        state.apply_event(Event::JobDone {
+            job,
+            ok: true,
+            code: None,
+            message: None,
+            payload: Some(libellus_core::JobPayload {
+                path: Some(PathBuf::from("saved.pdf")),
+                bytes: None,
+                pages: None,
+            }),
+        });
+
+        assert_eq!(state.staged_document_edit_count(), 0);
+    }
+
+    #[test]
+    fn assistant_pages_follow_the_plan_and_cite_output_pages() {
+        let mut state = state_with_a_document();
+        let tab = state.tabs.active().expect("active tab");
+        let first = tab.model().pages[0].source_index;
+        let second = tab.model().pages[1].source_index;
+        let tab = state.tabs.active_tab_mut().expect("active tab");
+        tab.set_text(second, vec![libellus_core::TextLine::new("later", vec![])]);
+        tab.set_text(first, vec![libellus_core::TextLine::new("earlier", vec![])]);
+
+        let pages = state.assistant_pages().expect("assistant pages");
+        assert_eq!(pages.len(), 3);
+        assert_eq!(pages[0].page, 1);
+        assert_eq!(pages[0].text, "earlier");
+        assert_eq!(pages[1].page, 2);
+        assert_eq!(pages[1].text, "later");
+        assert_eq!(pages[2].page, 3);
+        assert!(pages[2].text.is_empty(), "unextracted pages stay empty, not invented");
+    }
+
+    #[test]
+    fn a_missing_pack_names_the_action_that_imports_one() {
+        let reason = AppState::assistant_error(AiRefusal::ModelMissing {
+            searched: vec![PathBuf::from("ai-packs")],
+        });
+        assert!(reason.contains("ai-packs"));
+        assert!(reason.contains("Import a pack directory"));
+    }
+}

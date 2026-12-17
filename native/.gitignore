@@ -1,0 +1,13 @@
+# Build output.
+target/
+
+# The pdfium binary is fetched by `scripts/fetch-pdfium.*`, never committed.
+vendor/pdfium/*
+!vendor/pdfium/.gitkeep
+
+# OCR models are fetched by `scripts/fetch-ocr-models.*`, never committed.
+vendor/ocr/*
+!vendor/ocr/.gitkeep
+
+# Temp files written by the atomic write path before the rename.
+*.libellus-tmp

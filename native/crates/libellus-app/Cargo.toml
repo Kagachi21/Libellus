@@ -1,0 +1,38 @@
+[package]
+name = "libellus-app"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+libellus-core = { path = "../libellus-core" }
+# `libellus-render` now carries `pdfium-render` (T-06), so naming it adds that
+# compilation unit here as well. The native library is still loaded only at
+# runtime, on the render thread, and a missing library is reported as
+# `RenderUnavailableReason` rather than failing the build (ADR-14).
+libellus-render = { path = "../libellus-render" }
+# FR-112/FR-113: the cloud connector settings surface. The crate is serde-free
+# and links no HTTP client; the settings only name prerequisites (SharePoint
+# tenant consent, Adobe's terms) and carry no token field.
+libellus-net = { path = "../libellus-net" }
+
+# The window and its painter. The versions are decided once, in
+# `native/Cargo.toml`; see the `[VERIFY]` note there about the two strings having
+# to match.
+eframe = { workspace = true }
+egui = { workspace = true }
+
+# `state/prefs.rs` writes `settings.json`, so the app needs the same serde pair
+# `libellus-core` uses. Neither is a new version decision: both are already in
+# `[workspace.dependencies]`.
+serde = { workspace = true }
+serde_json = { workspace = true }
+
+# FR-115: the web target's picker only. The section is scoped to wasm32, so
+# the desktop build does not gain a single dependency from it.
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+wasm-bindgen = { workspace = true }
+wasm-bindgen-futures = { workspace = true }
+js-sys = { workspace = true }
+web-sys = { workspace = true }

@@ -1,0 +1,30 @@
+[package]
+name = "libellus-net"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Cloud connectors for Libellus: OAuth 2.0 + PKCE, keychain token storage and provider shapes. No serde; HTTP and keychain backends are opt-in."
+
+[features]
+# The default build links no network client and no keychain backend. `os-client`
+# is opt-in and adds no Cargo dependency: it uses curl and the operating system's
+# own credential store through `std::process::Command`, the same documented
+# exception as core's `platform` module. Both halves are separate so a host can
+# link a transport without granting token storage, or the reverse.
+default = []
+os-client = []
+os-keychain = []
+
+[dependencies]
+# `NetRefusal::error` returns a `CoreError` with a stated code (FR-77), so the
+# connector refuses in the same taxonomy as every other operation.
+libellus-core = { path = "../libellus-core" }
+# PKCE S256 is SHA-256 over the verifier. Pure Rust, already pinned in the
+# workspace for FR-105.
+sha2 = { workspace = true }
+# Deliberately no `serde`: FR-73's token rule is that token material goes to
+# the keychain and never to a serialiser. With no serde in this manifest the
+# rule is checkable by reading the manifest, not only the code.
+# Deliberately no HTTP client: the transport sits behind `HttpTransport`, and
+# `UnwiredTransport` reports that none is linked in this build.
