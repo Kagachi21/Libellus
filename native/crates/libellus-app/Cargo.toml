@@ -16,6 +16,9 @@ libellus-render = { path = "../libellus-render" }
 # and links no HTTP client; the settings only name prerequisites (SharePoint
 # tenant consent, Adobe's terms) and carry no token field.
 libellus-net = { path = "../libellus-net" }
+# FR-105 / Task 6: certificates from the Windows certificate store. The crate
+# keeps its CryptoAPI calls to itself; the app names no platform type.
+libellus-certstore = { path = "../libellus-certstore" }
 
 # The window and its painter. The versions are decided once, in
 # `native/Cargo.toml`; see the `[VERIFY]` note there about the two strings having

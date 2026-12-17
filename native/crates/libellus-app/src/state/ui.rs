@@ -755,6 +755,12 @@ pub struct DocumentToolsForm {
     pub redact_page: String,
     pub redact_rect: [String; 4],
     pub redact_images: bool,
+    /// `file` for a PKCS#12 file, `store` for the Windows certificate store.
+    pub sign_source: String,
+    /// Certificates read from the Windows Personal stores, as last loaded.
+    pub sign_store_certs: Vec<libellus_certstore::StoreCertificate>,
+    /// SHA-1 thumbprint of the chosen store certificate.
+    pub sign_store_thumbprint: String,
     pub sign_cert: String,
     /// Held only for the current submission. The custom `Debug` omits it so a
     /// state dump cannot print a certificate password.
@@ -812,6 +818,9 @@ impl DocumentToolsForm {
             redact_page: "1".to_string(),
             redact_rect: ["10".to_string(), "10".to_string(), "100".to_string(), "30".to_string()],
             redact_images: false,
+            sign_source: "file".to_string(),
+            sign_store_certs: Vec::new(),
+            sign_store_thumbprint: String::new(),
             sign_cert: String::new(),
             sign_password: String::new(),
             sign_page: "1".to_string(),

@@ -190,15 +190,15 @@ pub fn pkcs12_kdf(
 }
 
 fn repeat_to_multiple(data: &[u8], multiple: usize) -> Vec<u8> {
-    if data.is_empty() {
+    if data.is_empty() || multiple == 0 {
         return Vec::new();
     }
-    let repeats = data.len().div_ceil(multiple);
-    let mut out = Vec::with_capacity(repeats * multiple);
-    for _ in 0..repeats {
+    let target = data.len().div_ceil(multiple) * multiple;
+    let mut out = Vec::with_capacity(target);
+    while out.len() < target {
         out.extend_from_slice(data);
     }
-    out.truncate(repeats * multiple);
+    out.truncate(target);
     out
 }
 

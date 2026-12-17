@@ -114,7 +114,7 @@ pub fn open(bytes: &[u8], password: &str) -> Result<Signer, SignError> {
         issuer_der: chosen.issuer_der.clone(),
         serial: chosen.serial.clone(),
         subject: chosen.subject_display.clone(),
-        private_key,
+        key: crate::KeyMaterial::Rsa(private_key),
     })
 }
 

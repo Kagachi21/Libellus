@@ -92,6 +92,13 @@ pub fn spec_from_pkcs12(
     Ok(SignatureSpec { layout, signer })
 }
 
+/// Builds one spec around a signer that was created elsewhere — for example
+/// one whose key stays in the Windows certificate store. The layout and the
+/// signer are the whole spec; nothing is opened or read here.
+pub fn spec_from_signer(layout: SignatureLayout, signer: libellus_sign::Signer) -> SignatureSpec {
+    SignatureSpec { layout, signer }
+}
+
 /// The objects [`reserve`] added, so [`apply`] can find the signature
 /// dictionary again after serialisation.
 #[derive(Debug, Clone)]

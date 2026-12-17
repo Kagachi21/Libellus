@@ -168,7 +168,8 @@ pub use pdf::repair::{
 };
 pub use pdf::sanitise::{SanitiseReport, SanitiseSpec, SANITISE_LIMITATION};
 pub use pdf::sign::{
-    spec_from_pkcs12, SignatureLayout, SignatureRefusal, SignatureReport, SignatureSpec,
+    spec_from_pkcs12, spec_from_signer, SignatureLayout, SignatureRefusal, SignatureReport,
+    SignatureSpec,
     SignatureVerification, SIGNATURE_LIMITATION, SIGNATURE_SUBFILTER,
 };
 pub use pdf::{PdfCtx, PdfVersion};

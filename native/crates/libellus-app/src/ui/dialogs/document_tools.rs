@@ -212,14 +212,70 @@ fn redact(ui: &mut egui::Ui, state: &mut AppState) {
 
 fn sign(ui: &mut egui::Ui, state: &mut AppState) {
     ui.label("A certificate signature reserves one /Sig field and signs the saved bytes. It does not claim the certificate is trusted.");
-    text_field(ui, "PKCS#12 file", "tools-sign-cert", &mut state.ui.document_tools.sign_cert);
-    a11y::describe(ui, "Certificate password");
-    ui.add(
-        egui::TextEdit::singleline(&mut state.ui.document_tools.sign_password)
-            .id(egui::Id::new("tools-sign-password"))
-            .password(true)
-            .desired_width(260.0),
-    );
+    ui.horizontal(|ui| {
+        let to_file = ui
+            .selectable_value(
+                &mut state.ui.document_tools.sign_source,
+                "file".to_string(),
+                "PKCS#12 file",
+            )
+            .clicked();
+        if to_file {
+            state.ui.document_tools.notice = None;
+        }
+        let to_store = ui
+            .selectable_value(
+                &mut state.ui.document_tools.sign_source,
+                "store".to_string(),
+                "Windows certificate store",
+            )
+            .clicked();
+        if to_store && state.ui.document_tools.sign_store_certs.is_empty() {
+            state.refresh_store_certificates();
+        }
+    });
+    if state.ui.document_tools.sign_source == "store" {
+        ui.label("The key stays in the Windows store and is never exported. A key that needs a PIN prompt is refused.");
+        if ui.button("Load certificates").clicked() {
+            state.refresh_store_certificates();
+        }
+        let selected = state.ui.document_tools.sign_store_thumbprint.clone();
+        let selected_label = state
+            .ui
+            .document_tools
+            .sign_store_certs
+            .iter()
+            .find(|certificate| certificate.thumbprint == selected)
+            .map(|certificate| certificate.label())
+            .unwrap_or_else(|| "No certificate selected".to_string());
+        a11y::describe(ui, "Certificate from the Windows store");
+        egui::ComboBox::from_id_source("tools-sign-store-cert")
+            .selected_text(selected_label)
+            .width(360.0)
+            .show_ui(ui, |ui| {
+                let certificates = state.ui.document_tools.sign_store_certs.clone();
+                for certificate in certificates {
+                    ui.selectable_value(
+                        &mut state.ui.document_tools.sign_store_thumbprint,
+                        certificate.thumbprint.clone(),
+                        certificate.label(),
+                    );
+                }
+            });
+        ui.label(
+            egui::RichText::new(libellus_certstore::CERTSTORE_LIMITATION)
+                .size(theme::TYPE_SMALL),
+        );
+    } else {
+        text_field(ui, "PKCS#12 file", "tools-sign-cert", &mut state.ui.document_tools.sign_cert);
+        a11y::describe(ui, "Certificate password");
+        ui.add(
+            egui::TextEdit::singleline(&mut state.ui.document_tools.sign_password)
+                .id(egui::Id::new("tools-sign-password"))
+                .password(true)
+                .desired_width(260.0),
+        );
+    }
     text_field(ui, "Page", "tools-sign-page", &mut state.ui.document_tools.sign_page);
     rect_fields(ui, "Signature rect", "tools-sign-rect", &mut state.ui.document_tools.sign_rect);
     text_field(ui, "Field name", "tools-sign-field", &mut state.ui.document_tools.sign_field);

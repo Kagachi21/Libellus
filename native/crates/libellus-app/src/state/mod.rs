@@ -1622,24 +1622,63 @@ impl AppState {
 
     /// Stages one certificate signature, opening the PKCS#12 file here so a
     /// bad certificate is a form error rather than a failure during the write.
+    /// Reads the certificates in the Windows Personal stores into the form.
+    /// A store the user may not open is skipped by the crate; a non-Windows
+    /// build reports that the store does not exist rather than pretending it
+    /// is empty.
+    pub fn refresh_store_certificates(&mut self) {
+        match libellus_certstore::list_certificates() {
+            Ok(mut certificates) => {
+                certificates.sort_by(|left, right| {
+                    right
+                        .has_private_key
+                        .cmp(&left.has_private_key)
+                        .then_with(|| {
+                            left.subject
+                                .to_lowercase()
+                                .cmp(&right.subject.to_lowercase())
+                        })
+                        .then_with(|| left.store.cmp(&right.store))
+                });
+                let current = self.ui.document_tools.sign_store_thumbprint.clone();
+                if !certificates
+                    .iter()
+                    .any(|certificate| certificate.thumbprint == current)
+                {
+                    self.ui.document_tools.sign_store_thumbprint = certificates
+                        .iter()
+                        .find(|certificate| certificate.has_private_key)
+                        .map(|certificate| certificate.thumbprint.clone())
+                        .unwrap_or_default();
+                }
+                let usable = certificates
+                    .iter()
+                    .filter(|certificate| certificate.has_private_key)
+                    .count();
+                self.ui.document_tools.notice = Some(format!(
+                    "{usable} certificate{} with a private key in the Windows Personal stores ({} listed).",
+                    if usable == 1 { "" } else { "s" },
+                    certificates.len()
+                ));
+                self.ui.document_tools.sign_store_certs = certificates;
+            }
+            Err(reason) => {
+                self.ui.document_tools.sign_store_certs.clear();
+                self.ui.document_tools.notice = Some(reason);
+            }
+        }
+    }
+
     pub fn stage_signature(&mut self) -> Result<(), String> {
         if !self.pending_edits.signatures.is_empty() {
             return Err("One certificate signature per save. Save this one before staging another.".to_string());
         }
         let form = &self.ui.document_tools;
-        let certificate = PathBuf::from(form.sign_cert.trim());
-        if certificate.as_os_str().is_empty() {
-            return Err("Choose the PKCS#12 certificate file.".to_string());
-        }
-        if !certificate.is_file() {
-            return Err(format!("{} is not a certificate file.", certificate.display()));
-        }
+        let from_store = form.sign_source.trim().eq_ignore_ascii_case("store");
         let field_name = form.sign_field.trim().to_string();
         if field_name.is_empty() {
             return Err("Type the signature field name.".to_string());
         }
-        let bytes = fs::read(&certificate)
-            .map_err(|error| format!("The certificate could not be read: {error}"))?;
         let layout = libellus_core::SignatureLayout {
             page: tools_page("Page", &form.sign_page)?,
             rect: tools_rect(&form.sign_rect)?,
@@ -1649,10 +1688,34 @@ impl AppState {
             date: form.sign_date.trim().to_string(),
             name: form.sign_name.trim().to_string(),
         };
-        let spec = libellus_core::spec_from_pkcs12(layout, &bytes, &form.sign_password)
-            .map_err(|error| error.user_message())?;
+        let (spec, clear_password) = if from_store {
+            let thumbprint = form.sign_store_thumbprint.trim().to_string();
+            if thumbprint.is_empty() {
+                return Err(
+                    "Choose a certificate from the Windows certificate store.".to_string(),
+                );
+            }
+            let signer = libellus_certstore::signer(&thumbprint)
+                .map_err(|reason| format!("The certificate could not be used: {reason}"))?;
+            (libellus_core::spec_from_signer(layout, signer), false)
+        } else {
+            let certificate = PathBuf::from(form.sign_cert.trim());
+            if certificate.as_os_str().is_empty() {
+                return Err("Choose the PKCS#12 certificate file.".to_string());
+            }
+            if !certificate.is_file() {
+                return Err(format!("{} is not a certificate file.", certificate.display()));
+            }
+            let bytes = fs::read(&certificate)
+                .map_err(|error| format!("The certificate could not be read: {error}"))?;
+            let spec = libellus_core::spec_from_pkcs12(layout, &bytes, &form.sign_password)
+                .map_err(|error| error.user_message())?;
+            (spec, true)
+        };
         self.pending_edits.signatures.push(spec);
-        self.ui.document_tools.sign_password.clear();
+        if clear_password {
+            self.ui.document_tools.sign_password.clear();
+        }
         self.ui.document_tools.notice =
             Some("Certificate signature staged for the next Save.".to_string());
         Ok(())
@@ -5360,6 +5423,26 @@ mod tests {
             adds[2].submit_url.as_deref(),
             Some("https://example.test/form")
         );
+    }
+
+    #[test]
+    fn staging_a_store_signature_needs_a_chosen_certificate_and_ignores_the_file_path() {
+        let mut state = state_with_a_document();
+        state.ui.document_tools.sign_source = "store".to_string();
+        state.ui.document_tools.sign_field = "Signature1".to_string();
+        let refused = state.stage_signature().expect_err("no certificate chosen");
+        assert!(refused.contains("certificate store"), "{refused}");
+        assert!(state.pending_edits.signatures.is_empty());
+
+        state.ui.document_tools.sign_cert = "does-not-exist.p12".to_string();
+        let refused = state.stage_signature().expect_err("still no certificate chosen");
+        assert!(refused.contains("certificate store"), "{refused}");
+
+        state.ui.document_tools.sign_store_thumbprint =
+            "0000000000000000000000000000000000000000".to_string();
+        let refused = state.stage_signature().expect_err("unknown thumbprint");
+        assert!(refused.contains("could not be used"), "{refused}");
+        assert!(state.pending_edits.signatures.is_empty());
     }
 
     #[test]

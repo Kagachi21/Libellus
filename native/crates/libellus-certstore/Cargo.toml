@@ -1,0 +1,16 @@
+[package]
+name = "libellus-certstore"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Windows certificate store access for Libellus signing: list certificates and sign digests with a store key without exporting it."
+
+[dependencies]
+libellus-sign = { path = "../libellus-sign" }
+
+# FR-105 / Task 6: the Windows CryptoAPI declarations. Only this crate names
+# it, and only for a Windows target; every other target compiles the stub
+# functions in lib.rs and links nothing.
+[target.'cfg(target_os = "windows")'.dependencies]
+windows-sys = { workspace = true }

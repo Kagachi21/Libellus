@@ -8,6 +8,7 @@ members = [
     "crates/libellus-sign",
     "crates/libellus-text",
     "crates/libellus-net",
+    "crates/libellus-certstore",
 ]
 
 [workspace.package]
@@ -72,6 +73,12 @@ hmac = "0.12"
 aes = "0.8"
 des = "0.8"
 rsa = "0.9"
+
+# Task 6: the Windows certificate store. `libellus-certstore` is the only crate
+# that names this dependency, and only for a Windows target, so every other
+# target compiles the stub and links nothing from it. The version matches the
+# one eframe/winit already pull in, so no new crate is fetched.
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Security_Cryptography"] }
 
 # The window. `libellus-app` is the only member that names these two, and it is
 # the only crate in the workspace allowed a window (ADR-11).
