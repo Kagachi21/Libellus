@@ -354,10 +354,11 @@ fn open(
         page_count,
         pdf_version: parsed.version.to_string(),
         info: meta.clone(),
-        // A file that core cannot decrypt never reaches this point, so the only
-        // encrypted files this build opens are ones it can edit. The renderer's
-        // own password path is not wired to the app yet.
-        encrypted: false,
+        // The security handler is read from the same bytes with the password
+        // that opened them, so a permissions-only file reports encrypted too.
+        encrypted: libellus_core::pdf::encrypt::inspect(&bytes, password)
+            .map(|security| security.encrypted)
+            .unwrap_or(false),
         editable: true,
         title: meta.title,
         author: meta.author,

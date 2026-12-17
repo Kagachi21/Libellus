@@ -2015,6 +2015,28 @@ impl AppState {
         )
     }
 
+    /// Retries the pending encrypted open with the password typed in the dialog.
+    pub fn submit_password(&mut self) -> Result<(), String> {
+        let path = PathBuf::from(self.ui.password.path.trim());
+        if path.as_os_str().is_empty() {
+            return Err("Open the file again.".to_string());
+        }
+        if !path.exists() {
+            return Err(format!("No file exists at {}.", path.display()));
+        }
+        let password = self.ui.password.password.clone();
+        if password.is_empty() {
+            return Err("Type the document's password.".to_string());
+        }
+        self.pending_open = Some(path.clone());
+        self.ui.password.notice = None;
+        self.queue(Command::Open {
+            path,
+            password: Some(password),
+        });
+        Ok(())
+    }
+
     /// Opens the New document dialog, seeding the output path when it is empty.
     pub fn open_new_doc(&mut self, focus: Option<egui::Id>) {
         if self.ui.new_doc.output.trim().is_empty() {
@@ -3015,9 +3037,23 @@ impl AppState {
                 self.pending_insert = None;
                 self.render = RenderStatus::Unavailable(RenderUnavailableReason::Other(message));
             }
-            Event::OpenFailed { message, .. } => {
+            Event::OpenFailed { code, message, .. } => {
                 if self.pending_insert.take().is_some() {
                     self.ui.insert_pages.notice = Some(message);
+                } else if matches!(code, ErrorCode::NeedsPassword | ErrorCode::WrongPassword) {
+                    match self.pending_open.take() {
+                        Some(path) => {
+                            self.ui.password.path = path.to_string_lossy().to_string();
+                            self.ui.password.password.clear();
+                            self.ui.password.notice = if code == ErrorCode::WrongPassword {
+                                Some(message)
+                            } else {
+                                None
+                            };
+                            self.ui.open_modal(Modal::Password, None);
+                        }
+                        None => self.ui.notice = Some(message),
+                    }
                 } else {
                     self.pending_open = None;
                     self.ui.notice = Some(message);
@@ -3223,6 +3259,11 @@ impl AppState {
             return;
         }
         self.pending_open = None;
+        if self.ui.modal == Some(Modal::Password) {
+            self.ui.modal = None;
+            self.ui.password.password.clear();
+            self.ui.password.notice = None;
+        }
 
         let opened = match self.sources.open(&path) {
             Ok(opened) => opened,
@@ -4042,6 +4083,63 @@ mod tests {
             detail: None,
         });
         assert!(matches!(state.screen(), Screen::StartupError(_)));
+    }
+
+    #[test]
+    fn a_needs_password_reply_asks_for_the_password_and_retries_with_it() {
+        let mut state = state_with_a_document();
+        let path = std::env::temp_dir().join("libellus-locked-probe.pdf");
+        std::fs::write(&path, b"%PDF-1.7").expect("write probe");
+        state.queue_open(&path).expect("queue open");
+        let _ = state.take_commands();
+
+        state.apply_event(Event::OpenFailed {
+            code: ErrorCode::NeedsPassword,
+            message: "This file is encrypted and needs a password.".to_string(),
+            detail: None,
+        });
+        assert_eq!(state.ui.modal, Some(Modal::Password));
+        assert_eq!(state.ui.password.path, path.to_string_lossy());
+        assert!(state.ui.password.notice.is_none());
+
+        state.ui.password.password = "secret".to_string();
+        state.submit_password().expect("retry");
+        let commands = state.take_commands();
+        assert_eq!(commands.len(), 1);
+        assert!(matches!(
+            &commands[0],
+            Command::Open { password: Some(password), .. } if password == "secret"
+        ));
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn a_wrong_password_keeps_the_sheet_open_with_the_reason() {
+        let mut state = state_with_a_document();
+        let path = std::env::temp_dir().join("libellus-locked-probe-2.pdf");
+        std::fs::write(&path, b"%PDF-1.7").expect("write probe");
+        state.queue_open(&path).expect("queue open");
+        let _ = state.take_commands();
+        state.apply_event(Event::OpenFailed {
+            code: ErrorCode::NeedsPassword,
+            message: "This file is encrypted and needs a password.".to_string(),
+            detail: None,
+        });
+
+        state.ui.password.password = "wrong".to_string();
+        state.submit_password().expect("retry");
+        let _ = state.take_commands();
+        state.apply_event(Event::OpenFailed {
+            code: ErrorCode::WrongPassword,
+            message: "That password did not decrypt the file.".to_string(),
+            detail: None,
+        });
+        assert_eq!(state.ui.modal, Some(Modal::Password));
+        assert_eq!(
+            state.ui.password.notice.as_deref(),
+            Some("That password did not decrypt the file.")
+        );
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]

@@ -32,6 +32,7 @@ pub mod import;
 pub mod insert_pages;
 pub mod new_doc;
 pub mod open;
+pub mod password;
 pub mod overlay;
 pub mod preflight;
 pub mod protect;
@@ -75,6 +76,10 @@ pub fn show(ctx: &egui::Context, state: &mut AppState) {
         Modal::NewDoc => (
             "New document",
             "Create a blank PDF from a standard page size and a page count.",
+        ),
+        Modal::Password => (
+            "Password required",
+            "This file is encrypted. The password is used to decrypt it in memory and is never stored.",
         ),
         Modal::Annotate => (
             "Add markup",
@@ -154,6 +159,7 @@ pub fn show(ctx: &egui::Context, state: &mut AppState) {
                 Modal::InsertPages => insert_pages::show(ui, state),
                 Modal::Protect => protect::show(ui, state),
                 Modal::NewDoc => new_doc::show(ui, state),
+                Modal::Password => password::show(ui, state),
                 Modal::Annotate => annotate::show(ui, state),
                 Modal::Overlay => overlay::show(ui, state),
                 Modal::Tools => tools::show(ui, state),

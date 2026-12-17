@@ -387,6 +387,24 @@ impl NewDocForm {
     }
 }
 
+/// Fields for the password dialog shown when an open file is encrypted.
+#[derive(Debug, Clone)]
+pub struct PasswordForm {
+    pub path: String,
+    pub password: String,
+    pub notice: Option<String>,
+}
+
+impl PasswordForm {
+    pub fn new() -> Self {
+        Self {
+            path: String::new(),
+            password: String::new(),
+            notice: None,
+        }
+    }
+}
+
 /// Fields for the Tools dialog.
 ///
 /// Values stay as strings until submission. A half-typed page range or quality
@@ -844,6 +862,8 @@ pub enum Modal {
     Protect,
     /// A blank document from a page size and page count.
     NewDoc,
+    /// The open file is encrypted; ask for its password.
+    Password,
     /// Crop margins staged for the next save. Cropping changes the `/CropBox`
     /// only; the dialog says so because a crop is not a redaction.
     Crop,
@@ -1053,6 +1073,7 @@ pub struct UiState {
     pub insert_pages: InsertPagesForm,
     pub protect: ProtectForm,
     pub new_doc: NewDocForm,
+    pub password: PasswordForm,
     pub import: ImportForm,
     pub capture: CaptureForm,
     pub scan: ScanForm,
@@ -1123,6 +1144,7 @@ impl UiState {
             insert_pages: InsertPagesForm::new(),
             protect: ProtectForm::new(),
             new_doc: NewDocForm::new(),
+            password: PasswordForm::new(),
             import: ImportForm::new(),
             capture: CaptureForm::new(),
             scan: ScanForm::new(),
