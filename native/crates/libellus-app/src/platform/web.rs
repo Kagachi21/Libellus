@@ -168,7 +168,7 @@ pub async fn start() -> Result<(), JsValue> {
         .start(
             canvas,
             eframe::WebOptions::default(),
-            Box::new(move |cc| Ok(Box::new(crate::app::LibellusApp::new(cc, prefs)))),
+            Box::new(move |cc| Ok(Box::new(crate::app::LibellusApp::new(cc, prefs, None)))),
         )
         .await
 }

@@ -58,12 +58,25 @@ fn main() -> eframe::Result<()> {
 
     let prefs = Settings::load();
     let options = native_options(&prefs);
+    let startup = startup_path();
 
     eframe::run_native(
         "Libellus",
         options,
-        Box::new(move |cc| Ok(Box::new(app::LibellusApp::new(cc, prefs)))),
+        Box::new(move |cc| Ok(Box::new(app::LibellusApp::new(cc, prefs, startup)))),
     )
+}
+
+/// The file named on the command line, if one was given.
+///
+/// `libellus-app.exe some.pdf` opens that document at launch. A flag (an
+/// argument starting with `-`) is ignored rather than treated as a path, so an
+/// unrecognised option does not turn into a "no file exists at -x" notice.
+fn startup_path() -> Option<std::path::PathBuf> {
+    std::env::args_os()
+        .skip(1)
+        .map(std::path::PathBuf::from)
+        .find(|arg| !arg.to_string_lossy().starts_with('-'))
 }
 
 /// The window, sized from the stored geometry when there is a usable one.

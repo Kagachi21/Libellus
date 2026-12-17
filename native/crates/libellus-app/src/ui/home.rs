@@ -78,6 +78,13 @@ pub fn show(ctx: &egui::Context, state: &mut AppState) {
             });
 
             ui.add_space(theme::SPACE_2);
+            if let Some(notice) = &state.ui.notice {
+                ui.label(
+                    egui::RichText::new(notice.as_str())
+                        .color(ui.visuals().error_fg_color)
+                        .size(theme::TYPE_BODY),
+                );
+            }
             if let Some(reason) = commands::spec(CommandId::Open).availability(&context).message() {
                 ui.label(egui::RichText::new(reason).size(theme::TYPE_SMALL));
             }

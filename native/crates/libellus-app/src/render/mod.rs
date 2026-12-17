@@ -17,10 +17,36 @@ pub mod texture_cache;
 pub mod viewer_state;
 pub mod visible;
 
-use std::sync::mpsc::{self, Receiver, Sender, SyncSender};
+use std::sync::mpsc::{self, Receiver, SendError, Sender, SyncSender};
+use std::sync::Arc;
 
 use libellus_core::limits::RENDER_COMMAND_QUEUE;
 use libellus_core::message::{Command, Event};
+
+/// A sender that wakes the UI thread after every event.
+///
+/// egui only repaints when something asks it to. A worker on its own thread that
+/// sends an event without requesting a repaint leaves the window showing the
+/// previous frame until the user moves the mouse — an open that "does nothing",
+/// a progress bar that never advances. Every worker event goes through this
+/// wrapper, which calls the repaint callback the app installed.
+#[derive(Clone)]
+pub struct EventSink {
+    tx: Sender<Event>,
+    wake: Arc<dyn Fn() + Send + Sync>,
+}
+
+impl EventSink {
+    pub fn new(tx: Sender<Event>, wake: Arc<dyn Fn() + Send + Sync>) -> Self {
+        Self { tx, wake }
+    }
+
+    pub fn send(&self, event: Event) -> Result<(), SendError<Event>> {
+        let result = self.tx.send(event);
+        (self.wake)();
+        result
+    }
+}
 
 /// The app side of the protocol.
 ///

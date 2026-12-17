@@ -21,7 +21,8 @@
 use eframe::egui;
 
 use crate::format;
-use crate::input::commands::{self, CommandContext, CommandId};
+use crate::input::commands::{self, Category, CommandContext, CommandId};
+use crate::input::shortcuts;
 use crate::render::viewer_state::ViewerState;
 use crate::state::ui::Mode;
 use crate::state::AppState;
@@ -32,10 +33,13 @@ use crate::ui::{comment_panel, organize, viewer};
 const TAB_STRIP_HEIGHT: f32 = 36.0;
 /// The toolbar.
 const TOOLBAR_HEIGHT: f32 = 44.0;
+/// The menu bar above the toolbar.
+const MENU_HEIGHT: f32 = 26.0;
 /// The status bar.
 const STATUS_HEIGHT: f32 = 24.0;
 
 pub fn show(ctx: &egui::Context, state: &mut AppState, viewer: &mut ViewerState) {
+    menu_bar(ctx, state);
     tab_strip(ctx, state);
     toolbar(ctx, state);
     viewer::find_bar(ctx, state);
@@ -63,6 +67,57 @@ pub fn show(ctx: &egui::Context, state: &mut AppState, viewer: &mut ViewerState)
             });
     }
     viewer::show(ctx, state, viewer);
+}
+
+/// The menu bar: every command, grouped by the registry's own categories.
+///
+/// The toolbar is one row and a narrow window cannot show every control on it;
+/// the menu is the width-independent way in. Both read the same registry, so a
+/// command that is unavailable in one is unavailable in the other with the same
+/// reason.
+fn menu_bar(ctx: &egui::Context, state: &mut AppState) {
+    let context = state.command_context();
+    let mut run = None;
+
+    egui::TopBottomPanel::top("shell-menu")
+        .exact_height(MENU_HEIGHT)
+        .show(ctx, |ui| {
+            ui.horizontal_centered(|ui| {
+                for category in Category::ALL {
+                    ui.menu_button(category.label(), |ui| {
+                        for spec in commands::COMMANDS
+                            .iter()
+                            .filter(|spec| spec.category == category)
+                        {
+                            let availability = spec.availability(&context);
+                            let text = match spec.shortcut {
+                                Some(shortcut) => format!(
+                                    "{}    {}",
+                                    spec.label,
+                                    shortcuts::label(shortcut)
+                                ),
+                                None => spec.label.to_string(),
+                            };
+                            let response = ui.add_enabled(
+                                availability.is_enabled(),
+                                egui::Button::new(text).frame(false),
+                            );
+                            if let Some(reason) = availability.message() {
+                                response.clone().on_disabled_hover_text(reason);
+                            }
+                            if response.clicked() {
+                                run = Some(spec.id);
+                                ui.close_menu();
+                            }
+                        }
+                    });
+                }
+            });
+        });
+
+    if let Some(id) = run {
+        state.run(id, None);
+    }
 }
 
 fn tab_strip(ctx: &egui::Context, state: &mut AppState) {
@@ -108,9 +163,9 @@ fn toolbar(ctx: &egui::Context, state: &mut AppState) {
     let mut run = None;
 
     egui::TopBottomPanel::top("shell-toolbar")
-        .exact_height(TOOLBAR_HEIGHT)
+        .min_height(TOOLBAR_HEIGHT)
         .show(ctx, |ui| {
-            ui.horizontal_centered(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 for id in [
                     CommandId::Open,
                     CommandId::ImportImage,

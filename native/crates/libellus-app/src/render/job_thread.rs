@@ -8,7 +8,9 @@
 //! including cancellation and failure.
 
 use std::collections::HashMap;
-use std::sync::mpsc::{Receiver, Sender};
+use std::sync::mpsc::Receiver;
+
+use super::EventSink;
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 
@@ -22,7 +24,7 @@ use libellus_core::{
 
 /// Starts the worker. It owns its own command receiver; `app.rs` routes
 /// `Run` and `Cancel` here and sends raster commands to the render worker.
-pub fn spawn(commands: Receiver<Command>, events: Sender<Event>) -> JoinHandle<()> {
+pub fn spawn(commands: Receiver<Command>, events: EventSink) -> JoinHandle<()> {
     let commands = Arc::new(Mutex::new(commands));
     let fallback_commands = Arc::clone(&commands);
     let fallback_events = events.clone();
@@ -44,7 +46,7 @@ pub fn spawn(commands: Receiver<Command>, events: Sender<Event>) -> JoinHandle<(
         })
 }
 
-fn run(commands: &Receiver<Command>, events: Sender<Event>) {
+fn run(commands: &Receiver<Command>, events: EventSink) {
     let mut cancellations: HashMap<JobId, CancelToken> = HashMap::new();
 
     while let Ok(command) = commands.recv() {
@@ -81,7 +83,7 @@ fn execute(
     job_id: JobId,
     job: &JobKind,
     cancel: &CancelToken,
-    events: &Sender<Event>,
+    events: &EventSink,
 ) -> Event {
     match job {
         JobKind::Save { dest, mode, model } => write(
@@ -155,7 +157,7 @@ fn split_to_dir(
     segments: &[libellus_core::Segment],
     model: &libellus_core::DocumentModel,
     cancel: &CancelToken,
-    events: &Sender<Event>,
+    events: &EventSink,
 ) -> Event {
     if segments.is_empty() {
         return failed(
@@ -277,7 +279,7 @@ fn images_to_pdf_job(
     policy: CollisionPolicy,
     cache_root: &std::path::Path,
     cancel: &CancelToken,
-    events: &Sender<Event>,
+    events: &EventSink,
 ) -> Event {
     if cancel.should_stop() {
         return cancelled(job_id, "The image import was cancelled before it started.");
@@ -321,7 +323,7 @@ fn write_export(
     files: &std::sync::Arc<Vec<libellus_core::export::job::ExportFile>>,
     note: Option<&str>,
     cancel: &CancelToken,
-    events: &Sender<Event>,
+    events: &EventSink,
 ) -> Event {
     let total = files.len() as u32;
     let mut written = Vec::new();
@@ -406,7 +408,7 @@ fn write(
     store: Option<libellus_core::SourceStore>,
     materialisation: Materialisation,
     cancel: &CancelToken,
-    events: &Sender<Event>,
+    events: &EventSink,
 ) -> Event {
     let page_count = model.page_count() as u32;
     if let Some(store) = store {

@@ -19,9 +19,11 @@ use libellus_core::message::Event;
 
 use crate::input::keyboard;
 use crate::render::viewer_state::ViewerState;
-use crate::render::Channels;
+use crate::render::{Channels, EventSink};
 #[cfg(not(target_arch = "wasm32"))]
 use crate::render::{job_thread, render_thread};
+#[cfg(not(target_arch = "wasm32"))]
+use std::sync::Arc;
 use crate::state::prefs::{Settings, WindowGeometry};
 use crate::state::{AppState, CommandOutcome, EscapeOutcome};
 use crate::{theme, ui};
@@ -46,14 +48,32 @@ pub struct LibellusApp {
 }
 
 impl LibellusApp {
-    pub fn new(_cc: &eframe::CreationContext<'_>, prefs: Settings) -> Self {
+    pub fn new(
+        cc: &eframe::CreationContext<'_>,
+        prefs: Settings,
+        startup: Option<std::path::PathBuf>,
+    ) -> Self {
         let (channels, command_rx, event_tx) = Channels::new();
         let (job_channels, job_command_rx, job_event_tx) = Channels::new();
 
+        // Every worker event wakes the UI. Without this, egui keeps showing the
+        // previous frame until the next mouse or key input, so an open or a
+        // finished job looks like nothing happened.
         #[cfg(not(target_arch = "wasm32"))]
-        let worker = Some(render_thread::spawn(command_rx, event_tx));
+        let wake: Arc<dyn Fn() + Send + Sync> = {
+            let ctx = cc.egui_ctx.clone();
+            Arc::new(move || ctx.request_repaint())
+        };
         #[cfg(not(target_arch = "wasm32"))]
-        let job_worker = Some(job_thread::spawn(job_command_rx, job_event_tx));
+        let worker = Some(render_thread::spawn(
+            command_rx,
+            EventSink::new(event_tx, Arc::clone(&wake)),
+        ));
+        #[cfg(not(target_arch = "wasm32"))]
+        let job_worker = Some(job_thread::spawn(
+            job_command_rx,
+            EventSink::new(job_event_tx, wake),
+        ));
         #[cfg(target_arch = "wasm32")]
         let _ = (command_rx, event_tx, job_command_rx, job_event_tx);
 
@@ -66,6 +86,15 @@ impl LibellusApp {
                         .to_string(),
                 ),
             );
+        }
+
+        // A path given on the command line opens as soon as the first frame
+        // runs, so double-clicking a file or dropping one on the executable
+        // lands in the document instead of the home screen.
+        if let Some(path) = startup {
+            if let Err(message) = state.queue_open(&path) {
+                state.ui.notice = Some(message);
+            }
         }
 
         Self {
@@ -133,9 +162,15 @@ impl eframe::App for LibellusApp {
         // event value; the state only handles the facts it owns.
         let mut events: Vec<Event> = self.channels.event_rx.try_iter().collect();
         events.extend(self.job_channels.event_rx.try_iter());
+        let had_events = !events.is_empty();
         for event in events {
             self.viewer.apply_event(ctx, &event);
             self.state.apply_event(event);
+        }
+        // An event applied during this frame can queue a render request or
+        // change the screen; keep frames coming until the queue settles.
+        if had_events {
+            ctx.request_repaint();
         }
 
         // A panic is a screen, not a crash. The hook in `main.rs` put the message

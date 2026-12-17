@@ -11,7 +11,9 @@
 //! bytes for a later save, so it pins there.
 
 use std::collections::HashMap;
-use std::sync::mpsc::{Receiver, Sender};
+use std::sync::mpsc::Receiver;
+
+use super::EventSink;
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 
@@ -29,7 +31,7 @@ use libellus_render::{Renderer, RenderUnavailableReason as RenderReason};
 use crate::format;
 
 /// Starts the worker. The caller keeps only the app-side channel ends.
-pub fn spawn(commands: Receiver<Command>, events: Sender<Event>) -> JoinHandle<()> {
+pub fn spawn(commands: Receiver<Command>, events: EventSink) -> JoinHandle<()> {
     let commands = Arc::new(Mutex::new(commands));
     let fallback_commands = Arc::clone(&commands);
     let fallback_events = events.clone();
@@ -53,7 +55,7 @@ pub fn spawn(commands: Receiver<Command>, events: Sender<Event>) -> JoinHandle<(
         })
 }
 
-fn run(commands: &Receiver<Command>, events: Sender<Event>) {
+fn run(commands: &Receiver<Command>, events: EventSink) {
     let mut renderer: Option<Renderer> = None;
     let mut cancellations: HashMap<libellus_core::JobId, libellus_core::CancelToken> =
         HashMap::new();
@@ -101,7 +103,7 @@ fn run(commands: &Receiver<Command>, events: Sender<Event>) {
 
 fn handle(
     renderer: &Renderer,
-    events: &Sender<Event>,
+    events: &EventSink,
     cancellations: &mut HashMap<libellus_core::JobId, libellus_core::CancelToken>,
     command: Command,
 ) {
@@ -195,7 +197,7 @@ fn handle(
 
 fn compare_documents(
     renderer: &Renderer,
-    events: &Sender<Event>,
+    events: &EventSink,
     id: libellus_core::JobId,
     first: &std::path::Path,
     second: &std::path::Path,
@@ -261,7 +263,7 @@ fn compare_documents(
 
 fn export(
     renderer: &Renderer,
-    events: &Sender<Event>,
+    events: &EventSink,
     id: libellus_core::JobId,
     spec: &libellus_core::export::job::ExportSpec,
     cancel: &libellus_core::CancelToken,
@@ -370,7 +372,7 @@ fn open(
 
 fn search(
     renderer: &Renderer,
-    events: &Sender<Event>,
+    events: &EventSink,
     key: libellus_core::SourceKey,
     pages: Vec<u32>,
     query: &str,
