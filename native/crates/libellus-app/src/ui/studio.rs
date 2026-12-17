@@ -92,7 +92,6 @@ pub fn show(ctx: &egui::Context, state: &mut AppState, viewer: &mut ViewerState)
 struct NavEntry {
     view: View,
     icon: &'static str,
-    badge: Option<&'static str>,
 }
 
 fn nav_sections() -> [(&'static str, Vec<NavEntry>); 3] {
@@ -100,28 +99,28 @@ fn nav_sections() -> [(&'static str, Vec<NavEntry>); 3] {
         (
             "UTAMA",
             vec![
-                NavEntry { view: View::Home, icon: "🏠", badge: None },
-                NavEntry { view: View::Files, icon: "📁", badge: None },
-                NavEntry { view: View::Tools, icon: "🧰", badge: None },
+                NavEntry { view: View::Home, icon: "🏠" },
+                NavEntry { view: View::Files, icon: "📁" },
+                NavEntry { view: View::Tools, icon: "🧰" },
             ],
         ),
         (
             "UNGGULAN",
             vec![
-                NavEntry { view: View::Editor, icon: "✏️", badge: Some("PRO") },
-                NavEntry { view: View::Convert, icon: "🔄", badge: None },
-                NavEntry { view: View::Ocr, icon: "🔍", badge: None },
-                NavEntry { view: View::Sign, icon: "✍️", badge: None },
-                NavEntry { view: View::Forms, icon: "📋", badge: None },
-                NavEntry { view: View::Protect, icon: "🔐", badge: None },
-                NavEntry { view: View::Ai, icon: "🤖", badge: Some("BARU") },
+                NavEntry { view: View::Editor, icon: "✏️" },
+                NavEntry { view: View::Convert, icon: "🔄" },
+                NavEntry { view: View::Ocr, icon: "🔍" },
+                NavEntry { view: View::Sign, icon: "✍️" },
+                NavEntry { view: View::Forms, icon: "📋" },
+                NavEntry { view: View::Protect, icon: "🔐" },
+                NavEntry { view: View::Ai, icon: "🤖" },
             ],
         ),
         (
             "LAINNYA",
             vec![
-                NavEntry { view: View::Cloud, icon: "☁️", badge: None },
-                NavEntry { view: View::Settings, icon: "⚙️", badge: None },
+                NavEntry { view: View::Cloud, icon: "☁️" },
+                NavEntry { view: View::Settings, icon: "⚙️" },
             ],
         ),
     ]
@@ -181,7 +180,7 @@ fn sidebar(ctx: &egui::Context, state: &mut AppState, dark: bool) {
                                         .color(p.accent),
                                 );
                                 ui.label(
-                                    RichText::new("PDF STUDIO PRO")
+                                    RichText::new("PDF STUDIO")
                                         .size(10.0)
                                         .color(p.text_faint),
                                 );
@@ -282,7 +281,7 @@ fn sidebar(ctx: &egui::Context, state: &mut AppState, dark: bool) {
                                             let active = state.ui.studio.view == entry.view;
                                             if nav_item(
                                                 ui, p, dark, collapsed, active, entry.icon,
-                                                entry.view.label(), entry.badge,
+                                                entry.view.label(),
                                             ) {
                                                 switch_to = Some(entry.view);
                                             }
@@ -309,7 +308,6 @@ fn nav_item(
     active: bool,
     icon: &str,
     label: &str,
-    badge: Option<&str>,
 ) -> bool {
     let width = ui.available_width();
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 38.0), Sense::click());
@@ -342,21 +340,6 @@ fn nav_item(
             FontId::proportional(14.0),
             fg,
         );
-        if let Some(text) = badge {
-            let w = 10.0 + text.len() as f32 * 6.5 + 8.0;
-            let badge_rect = Rect::from_center_size(
-                egui::pos2(rect.right() - 12.0 - w * 0.5, rect.center().y),
-                Vec2::new(w, 18.0),
-            );
-            painter.rect_filled(badge_rect, 9.0, p.secondary);
-            painter.text(
-                badge_rect.center(),
-                Align2::CENTER_CENTER,
-                text,
-                FontId::proportional(10.0),
-                Color32::WHITE,
-            );
-        }
     }
     resp.clicked()
 }
