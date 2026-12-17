@@ -125,7 +125,7 @@ mod tests {
     use super::*;
     use crate::pdf::append::append_to_page;
     use crate::pdf::objects::{add_object, dict_get, dictionary_of, get_name, object_at, stream_content};
-    use lopdf::Object;
+    use lopdf::{Dictionary, Object};
 
     fn page_with_content() -> (Document, ObjectId, ObjectId, PdfRect) {
         let mut doc = Document::new();

@@ -483,7 +483,7 @@ mod tests {
         pages.insert(0, vec![line("NIK 1234567890123456")]);
         pages.insert(1, Vec::new());
         let provider = FixedProvider { pages };
-        let key = SourceKey::of_path("in.pdf");
+        let key = SourceKey::of_path(std::path::Path::new("in.pdf"));
 
         let scan = scan(&provider, &key, &[1, 2, 3], &[CandidateKind::Nik]).expect("scan");
 

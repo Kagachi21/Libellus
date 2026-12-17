@@ -206,7 +206,7 @@ mod tests {
     use super::*;
     use crate::geom::Rotation;
     use crate::overlay::{Anchor, NumberSpec, PageContext, Placement};
-    use crate::pdf::objects::get_name;
+    use crate::pdf::objects::{get_name, object_at};
 
     fn box_() -> PdfRect {
         PdfRect::new(0.0, 0.0, 200.0, 100.0)

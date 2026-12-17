@@ -241,12 +241,12 @@ mod tests {
         chunk.extend_from_slice(&crc32(b"IHDR", &ihdr).to_be_bytes());
         bytes.extend_from_slice(&chunk);
 
-        let mut idat_data = zlib::stored(&[255, 0, 0, 255]);
+        let mut idat_data = crate::pdf::zlib::stored(&[255, 0, 0, 255]);
         let mut idat = Vec::new();
         idat.extend_from_slice(&(idat_data.len() as u32).to_be_bytes());
         idat.extend_from_slice(b"IDAT");
         idat.append(&mut idat_data);
-        idat.extend_from_slice(&crc32(b"IDAT", &zlib::stored(&[255, 0, 0, 255])).to_be_bytes());
+        idat.extend_from_slice(&crc32(b"IDAT", &crate::pdf::zlib::stored(&[255, 0, 0, 255])).to_be_bytes());
         bytes.extend_from_slice(&idat);
 
         let mut iend = Vec::new();

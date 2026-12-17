@@ -548,7 +548,7 @@ mod tests {
         assert_eq!(get_name(colour, b"ColorSpace".as_slice()), Some("DeviceRGB"));
         assert_eq!(get_name(mask, b"ColorSpace".as_slice()), Some("DeviceGray"));
         assert_eq!(
-            super::objects::object_id(
+            crate::pdf::objects::object_id(
                 dict_get(colour, b"SMask".as_slice()).expect("soft mask reference")
             ),
             Some(objects.soft_mask)

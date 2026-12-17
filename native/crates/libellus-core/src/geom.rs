@@ -609,7 +609,8 @@ mod tests {
         ];
         for rotation in [Rotation::R0, Rotation::R90, Rotation::R180, Rotation::R270] {
             let t = transform(rotation);
-            for point in samples {
+            for sample in samples {
+                let point = PdfPoint::new(sample.0, sample.1);
                 let (u, v) = t.to_display(point);
                 let back = t.to_pdf(u, v);
                 assert!(

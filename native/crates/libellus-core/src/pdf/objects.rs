@@ -142,6 +142,19 @@ pub fn as_stream<'a>(doc: &'a Document, object: &'a Object) -> Option<&'a Stream
 /// signature change must cost one file. `Cow` so the decoded case does not copy
 /// a second time on its way into the caller's buffer.
 pub fn stream_content(stream: &Stream) -> (Cow<'_, [u8]>, bool) {
+    // lopdf's `decompressed_content` starts from an empty output and only
+    // fills it inside the filter loop, so an unfiltered stream comes back
+    // empty rather than unchanged. Read `/Filter` first: no filter means the
+    // content bytes are already the decoded bytes.
+    let unfiltered = match stream.dict.get(b"Filter") {
+        Err(_) => true,
+        Ok(Object::Null) => true,
+        Ok(Object::Array(items)) => items.is_empty(),
+        Ok(_) => false,
+    };
+    if unfiltered {
+        return (Cow::Borrowed(stream.content.as_slice()), true);
+    }
     match stream.decompressed_content() {
         Ok(bytes) => (Cow::Owned(bytes), true),
         Err(_) => (Cow::Borrowed(stream.content.as_slice()), false),

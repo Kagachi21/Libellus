@@ -1395,7 +1395,7 @@ mod tests {
                 assert_eq!(items.len(), 2);
                 assert_ne!(items[0], Object::Reference(original));
                 let id = match items[0] {
-                    Object::Reference(id) => *id,
+                    Object::Reference(id) => id,
                     _ => panic!("expected a stream reference"),
                 };
                 let stream = match objects::object_at(&doc, id) {

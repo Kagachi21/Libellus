@@ -22,10 +22,21 @@ pub fn show(ui: &mut egui::Ui, state: &mut AppState) {
     let report = state.ui.preflight.report.clone();
 
     a11y::describe(ui, "Profile");
-    ui.horizontal(|ui| {
-        ui.label(egui::RichText::new(profile.as_str()).size(theme::TYPE_UI));
-        ui.label(egui::RichText::new("offset is the only profile in this build").size(theme::TYPE_SMALL));
-    });
+    let mut profile = profile;
+    egui::ComboBox::from_id_source("preflight-profile")
+        .selected_text(profile.as_str())
+        .show_ui(ui, |ui| {
+            for name in libellus_core::PREFLIGHT_PROFILES {
+                ui.selectable_value(&mut profile, name.to_string(), name);
+            }
+        });
+    state.ui.preflight.profile = profile;
+    let description = match state.ui.preflight.profile.as_str() {
+        "pdfa" => "pdfa checks the XMP pdfaid identification, encryption and JavaScript.",
+        "pdfx" => "pdfx checks /GTS_PDFXVersion, the output intent and ICC profile, /TrimBox on every page and PDF/X-1a transparency.",
+        _ => "offset checks boxes, page sizes, colour usage, embedded fonts, image DPI and output intents.",
+    };
+    ui.label(egui::RichText::new(description).size(theme::TYPE_SMALL));
 
     a11y::describe(ui, "Minimum image DPI");
     ui.horizontal(|ui| {
@@ -74,7 +85,7 @@ mod tests {
     #[test]
     fn the_dialog_states_that_no_pixels_are_checked() {
         assert!(
-            PREFLIGHT_LIMITATION.contains("Painted colours and total ink coverage are not parsed")
+            PREFLIGHT_LIMITATION.contains("Total ink coverage and painted pixel colours are not evaluated")
         );
     }
 }

@@ -967,7 +967,7 @@ mod tests {
         assert_eq!(reports.len(), 1);
         assert_eq!(reports[0].action, "add");
 
-        let widget_id = ObjectId(reports[0].object, 0);
+        let widget_id = (reports[0].object, 0);
         let dict = dict_at(&doc, widget_id).expect("widget");
         assert_eq!(get_name(dict, b"Subtype"), Some("Widget"));
         assert_eq!(get_name(dict, b"FT"), Some("Tx"));
@@ -1010,7 +1010,7 @@ mod tests {
         assert_eq!(reports[0].action, "fill");
         assert_eq!(reports[0].value, "1200");
 
-        let widget_id = ObjectId(reports[0].object, 0);
+        let widget_id = (reports[0].object, 0);
         let dict = dict_at(&doc, widget_id).expect("widget");
         assert_eq!(value_text(dict_get(dict, b"V").expect("V")), "1200");
 
@@ -1058,7 +1058,7 @@ mod tests {
         assert_eq!(filled[0].checked, Some(true));
         assert_eq!(filled[0].value, "Yes");
 
-        let dict = dict_at(&doc, ObjectId(filled[0].object, 0)).expect("widget");
+        let dict = dict_at(&doc, (filled[0].object, 0)).expect("widget");
         assert_eq!(get_name(dict, b"AS"), Some("Yes"));
         assert_eq!(get_name(dict, b"V"), Some("Yes"));
         let ap = match dict_get(dict, b"AP") {
@@ -1086,7 +1086,7 @@ mod tests {
             font_size: 10.0,
         };
         let added = materialise(&mut doc, &[page_id], &[spec], &[], &[]).expect("added");
-        let dict = dict_at(&doc, ObjectId(added[0].object, 0)).expect("widget");
+        let dict = dict_at(&doc, (added[0].object, 0)).expect("widget");
         assert_eq!(get_name(dict, b"FT"), Some("Ch"));
         assert_eq!(get_array(dict, b"Opt").map(|items| items.len()), Some(2));
 
@@ -1128,7 +1128,7 @@ mod tests {
         assert_eq!(reports[0].action, "calc");
         assert_eq!(reports[0].value, "15");
 
-        let dict = dict_at(&doc, ObjectId(reports[0].object, 0)).expect("field");
+        let dict = dict_at(&doc, (reports[0].object, 0)).expect("field");
         assert_eq!(value_text(dict_get(dict, b"V").expect("V")), "15");
         let aa = match dict_get(dict, b"AA") {
             Some(Object::Dictionary(aa)) => aa.clone(),
