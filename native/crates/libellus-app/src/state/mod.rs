@@ -204,6 +204,10 @@ pub struct AppState {
     /// expected. The render worker reads the second file for its page count and
     /// page boxes; this records where its pages go and which tab receives them.
     pending_insert: Option<PendingInsert>,
+    /// Total pinned-source bytes of the document a compression job is
+    /// compressing. Read again when the job reports its written size, so the
+    /// report compares the same document before and after.
+    pending_compress: Option<u64>,
 }
 
 /// One queued insert. `pages` is `None` for every page of the source file;
@@ -236,6 +240,7 @@ impl AppState {
             search_pending: 0,
             compare_job: None,
             pending_insert: None,
+            pending_compress: None,
         }
     }
 
@@ -1894,6 +1899,7 @@ impl AppState {
 
     /// Queues a copy written through the compression pass.
     pub fn queue_compress(&mut self) -> Result<(), String> {
+        self.ui.tools.compress_report = None;
         let tab = self
             .active_tab()
             .ok_or_else(|| "Open a document first.".to_string())?;
@@ -1916,9 +1922,18 @@ impl AppState {
         let destination = PathBuf::from(self.ui.tools.compress_output.trim());
         Self::validate_output_path(&destination, "output")?;
         let model = Box::new(tab.model().clone());
+        let mut before = 0u64;
+        let mut seen = BTreeSet::new();
+        for source in &model.sources {
+            if seen.insert(source.key.as_str().to_string()) {
+                if let Ok(bytes) = self.sources.read_bytes(&source.key) {
+                    before = before.saturating_add(bytes.len() as u64);
+                }
+            }
+        }
         let mut materialisation = Self::tab_materialisation(tab, &self.pending_crops, &self.pending_edits);
         materialisation.compress = Some(spec);
-        self.queue_tool_job(
+        let queued = self.queue_tool_job(
             Some(tab.id()),
             JobKind::SaveWith {
                 dest: destination,
@@ -1928,7 +1943,11 @@ impl AppState {
                 store: self.sources.clone(),
                 materialisation: Box::new(materialisation),
             },
-        )
+        );
+        if queued.is_ok() {
+            self.pending_compress = Some(before);
+        }
+        queued
     }
 
     /// Commits the metadata draft to the plan, then queues a copy that writes it.
@@ -3200,6 +3219,7 @@ impl AppState {
                     return;
                 }
                 let running = self.job.take().expect("the id was matched above");
+                let compress_before = self.pending_compress.take();
                 if let Some(scratch) = self.scratch_pngs.remove(&job) {
                     // The job that read this PNG has ended, successfully or not.
                     // Leaving it behind would make every capture a leaked file.
@@ -3211,6 +3231,16 @@ impl AppState {
                     self.compare_job = None;
                 }
 
+                if let Some(before) = compress_before {
+                    match (ok, payload.as_ref().and_then(|payload| payload.bytes)) {
+                        (true, Some(after)) => {
+                            let report = compress_report(before, after);
+                            self.ui.tools.compress_report = Some(report.clone());
+                            self.ui.studio.toast = Some(report);
+                        }
+                        _ => self.ui.tools.compress_report = None,
+                    }
+                }
                 if ok {
                     if let Some(path) = payload.as_ref().and_then(|payload| payload.path.as_ref()) {
                         if running.write_back {
@@ -3812,6 +3842,52 @@ fn optional_field(text: &str) -> Option<String> {
     }
 }
 
+/// A byte count in binary units, for a compression report.
+fn format_bytes(bytes: u64) -> String {
+    const KB: f64 = 1024.0;
+    const MB: f64 = KB * 1024.0;
+    const GB: f64 = MB * 1024.0;
+    let value = bytes as f64;
+    if value >= GB {
+        format!("{:.1} GB", value / GB)
+    } else if value >= MB {
+        format!("{:.1} MB", value / MB)
+    } else if value >= KB {
+        format!("{:.0} KB", value / KB)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+/// The compression report: size before, size after and the saving.
+///
+/// Built from the pinned source bytes and the written file's size, so it
+/// reports what the job actually wrote rather than an estimate.
+pub fn compress_report(before: u64, after: u64) -> String {
+    if before == 0 {
+        return format!(
+            "Compression: wrote {} (the original size could not be measured).",
+            format_bytes(after)
+        );
+    }
+    if after >= before {
+        let growth = ((after - before) as f64 / before as f64 * 100.0).round() as i64;
+        return format!(
+            "Compression: {} → {} (no saving; {}% larger).",
+            format_bytes(before),
+            format_bytes(after),
+            growth
+        );
+    }
+    let saved = ((before - after) as f64 / before as f64 * 100.0).round() as i64;
+    format!(
+        "Compression: {} → {} (saved {}%).",
+        format_bytes(before),
+        format_bytes(after),
+        saved
+    )
+}
+
 /// Expands parsed 1-based ranges into 0-based page indices.
 fn expand_ranges(ranges: &[libellus_core::split::PageRange]) -> Vec<u32> {
     let mut pages = Vec::new();
@@ -4108,6 +4184,50 @@ mod tests {
             detail: None,
         });
         assert!(matches!(state.screen(), Screen::StartupError(_)));
+    }
+
+    #[test]
+    fn a_compression_report_states_before_after_and_the_saving() {
+        let report = compress_report(2 * 1024 * 1024, 1024 * 1024);
+        assert!(report.contains("2.0 MB"), "{report}");
+        assert!(report.contains("1.0 MB"), "{report}");
+        assert!(report.contains("saved 50%"), "{report}");
+
+        let larger = compress_report(1000, 1500);
+        assert!(larger.contains("no saving"), "{larger}");
+        assert!(larger.contains("50% larger"), "{larger}");
+
+        let unknown = compress_report(0, 2048);
+        assert!(unknown.contains("2 KB"), "{unknown}");
+    }
+
+    #[test]
+    fn a_finished_compression_job_stores_its_report_from_the_written_size() {
+        let mut state = state_with_a_document();
+        state.ui.tools.compress_preset = "web".to_string();
+        state.ui.tools.compress_output = "small.pdf".to_string();
+        state.queue_compress().expect("queue compress");
+        let job = state.job.as_ref().expect("running").id;
+
+        state.apply_event(Event::JobDone {
+            job,
+            ok: true,
+            code: None,
+            message: None,
+            payload: Some(libellus_core::JobPayload {
+                path: Some(PathBuf::from("small.pdf")),
+                bytes: Some(512),
+                pages: Some(1),
+            }),
+        });
+        let report = state
+            .ui
+            .tools
+            .compress_report
+            .as_ref()
+            .expect("report after a finished compression");
+        assert!(report.starts_with("Compression:"), "{report}");
+        assert!(report.contains("512 B"), "{report}");
     }
 
     #[test]

@@ -419,6 +419,8 @@ pub struct ToolsForm {
     pub compress_preset: String,
     pub compress_quality: String,
     pub compress_output: String,
+    /// The last compression report: size before, size after and the saving.
+    pub compress_report: Option<String>,
     /// Source values in title, author, subject, keywords, creator order.
     pub metadata_original: [String; 5],
     /// The editable copies, compared against `metadata_original` on submit so
@@ -445,6 +447,7 @@ impl ToolsForm {
             compress_preset: libellus_core::compress::CompressPreset::Web.as_str().to_string(),
             compress_quality: String::new(),
             compress_output: String::new(),
+            compress_report: None,
             metadata_original: Default::default(),
             metadata_value: Default::default(),
             metadata_producer: String::new(),

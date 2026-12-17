@@ -141,6 +141,10 @@ fn compress(ui: &mut egui::Ui, state: &mut AppState) {
         let result = state.queue_compress();
         run(result, "Compression queued.", state);
     }
+    if let Some(report) = &state.ui.tools.compress_report {
+        ui.add_space(theme::SPACE_2);
+        ui.label(egui::RichText::new(report).strong());
+    }
 }
 
 fn metadata(ui: &mut egui::Ui, state: &mut AppState) {
