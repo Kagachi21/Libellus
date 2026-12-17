@@ -745,11 +745,13 @@ pub struct DocumentToolsForm {
     pub link_target: String,
     pub field_name: String,
     pub field_value: String,
-    /// `text`, `checkbox` or `dropdown`.
+    /// `text`, `checkbox`, `dropdown`, `radio` or `pushbutton`.
     pub field_kind: String,
     pub field_page: String,
     pub field_rect: [String; 4],
     pub field_options: String,
+    /// Push button only: the http/https URL its `/SubmitForm` action targets.
+    pub field_submit_url: String,
     pub redact_page: String,
     pub redact_rect: [String; 4],
     pub redact_images: bool,
@@ -806,6 +808,7 @@ impl DocumentToolsForm {
             field_page: "1".to_string(),
             field_rect: ["10".to_string(), "10".to_string(), "120".to_string(), "30".to_string()],
             field_options: String::new(),
+            field_submit_url: String::new(),
             redact_page: "1".to_string(),
             redact_rect: ["10".to_string(), "10".to_string(), "100".to_string(), "30".to_string()],
             redact_images: false,

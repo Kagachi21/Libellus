@@ -164,11 +164,14 @@ fn fields(ui: &mut egui::Ui, state: &mut AppState) {
         }
     });
     ui.add_space(theme::SPACE_2);
+    ui.label(
+        "Radio: the name is the group and the value is this button's option; another radio with the same group name adds a button to it. Pushbutton: the value is the caption and the submit URL is required.",
+    );
     a11y::describe(ui, "New field kind");
     egui::ComboBox::from_id_source("tools-field-kind")
         .selected_text(state.ui.document_tools.field_kind.clone())
         .show_ui(ui, |ui| {
-            for kind in ["text", "checkbox", "dropdown"] {
+            for kind in ["text", "checkbox", "dropdown", "radio", "pushbutton"] {
                 ui.selectable_value(
                     &mut state.ui.document_tools.field_kind,
                     kind.to_string(),
@@ -183,6 +186,12 @@ fn fields(ui: &mut egui::Ui, state: &mut AppState) {
         "Dropdown options, comma separated",
         "tools-field-options",
         &mut state.ui.document_tools.field_options,
+    );
+    text_field(
+        ui,
+        "Submit URL (pushbutton)",
+        "tools-field-url",
+        &mut state.ui.document_tools.field_submit_url,
     );
 }
 

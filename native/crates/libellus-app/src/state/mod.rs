@@ -1531,8 +1531,9 @@ impl AppState {
         if name.is_empty() {
             return Err("Give the field a name.".to_string());
         }
-        let kind = libellus_core::FieldKind::parse(&form.field_kind)
-            .ok_or_else(|| "Field kind must be text, checkbox or dropdown.".to_string())?;
+        let kind = libellus_core::FieldKind::parse(&form.field_kind).ok_or_else(|| {
+            "Field kind must be text, checkbox, dropdown, radio or pushbutton.".to_string()
+        })?;
         let page = tools_page("Page", &form.field_page)?;
         let rect = tools_rect(&form.field_rect)?;
         let options = form
@@ -1547,6 +1548,23 @@ impl AppState {
         } else {
             Some(form.field_value.trim().to_string())
         };
+        if kind == libellus_core::FieldKind::Radio && value.is_none() {
+            return Err(
+                "A radio button needs a value: the option this button selects in its group."
+                    .to_string(),
+            );
+        }
+        let submit_url = if kind == libellus_core::FieldKind::PushButton {
+            let url = form.field_submit_url.trim().to_string();
+            if url.is_empty() {
+                return Err(
+                    "A push button needs a submit URL (http:// or https://).".to_string(),
+                );
+            }
+            Some(url)
+        } else {
+            None
+        };
         self.pending_edits
             .field_adds
             .push(libellus_core::FieldSpec {
@@ -1559,6 +1577,7 @@ impl AppState {
                 // Core derives a size from the rectangle when this is zero;
                 // a hidden field here would be a second, stale copy of that rule.
                 font_size: 0.0,
+                submit_url,
             });
         self.ui.document_tools.notice = Some("Field staged for the next Save.".to_string());
         Ok(())
@@ -5299,6 +5318,48 @@ mod tests {
         assert_eq!(materialisation.links.len(), 1);
         assert_eq!(materialisation.form_fills.len(), 1);
         assert_eq!(materialisation.redactions.len(), 1);
+    }
+
+    #[test]
+    fn staging_a_radio_button_and_a_push_button_carries_their_own_fields() {
+        let mut state = state_with_a_document();
+        state.ui.document_tools.field_kind = "radio".to_string();
+        state.ui.document_tools.field_name = "plan".to_string();
+        state.ui.document_tools.field_value = "Monthly".to_string();
+        state.stage_field_add().expect("first radio");
+        state.ui.document_tools.field_value = "Yearly".to_string();
+        state.stage_field_add().expect("second radio");
+
+        state.ui.document_tools.field_value.clear();
+        let refused = state
+            .stage_field_add()
+            .expect_err("a radio button without an option");
+        assert!(refused.contains("radio"), "{refused}");
+
+        state.ui.document_tools.field_kind = "pushbutton".to_string();
+        state.ui.document_tools.field_name = "send".to_string();
+        state.ui.document_tools.field_value = "Send".to_string();
+        state.ui.document_tools.field_submit_url = "https://example.test/form".to_string();
+        state.stage_field_add().expect("push button");
+
+        state.ui.document_tools.field_submit_url.clear();
+        let refused = state
+            .stage_field_add()
+            .expect_err("a push button without a URL");
+        assert!(refused.contains("submit URL"), "{refused}");
+
+        let adds = &state.pending_edits.field_adds;
+        assert_eq!(adds.len(), 3);
+        assert_eq!(adds[0].kind, libellus_core::FieldKind::Radio);
+        assert_eq!(adds[0].name, "plan");
+        assert_eq!(adds[0].value.as_deref(), Some("Monthly"));
+        assert_eq!(adds[1].value.as_deref(), Some("Yearly"));
+        assert_eq!(adds[2].kind, libellus_core::FieldKind::PushButton);
+        assert_eq!(adds[2].value.as_deref(), Some("Send"));
+        assert_eq!(
+            adds[2].submit_url.as_deref(),
+            Some("https://example.test/form")
+        );
     }
 
     #[test]

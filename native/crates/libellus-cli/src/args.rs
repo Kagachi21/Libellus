@@ -368,6 +368,8 @@ pub struct FormAddArgs {
     pub value: Option<String>,
     pub options: Vec<String>,
     pub font_size: f64,
+    /// Push button only: the http/https URL its /SubmitForm action posts to.
+    pub submit_url: Option<String>,
 }
 
 pub const DEFAULT_FORM_FONT_SIZE: f64 = 10.0;
@@ -1032,8 +1034,8 @@ USAGE
                           or --place <region.json> --file <edited.png>
                           -o <out.pdf> [--json] [--force]
   libellus-cli form    <file> --add text --page 2 --rect \"…\" --name total
-                          [--value \"…\"] [--option \"…\"] [--font-size 10] -o <out>
-                          [--json] [--force]
+                          [--value \"…\"] [--option \"…\"] [--url \"https://…\"]
+                          [--font-size 10] -o <out> [--json] [--force]
                           or --fill total=1200 [--fill …] -o <out> [--json] [--force]
                           or --calc total=A+B [--calc …] -o <out> [--json] [--force]
                           or --detect [--pages 1-3] [--json]
@@ -1223,12 +1225,17 @@ OPTIONS
                   page, rectangle and DPI; refuses a changed page or pixel size.
   --file          The edited image (PNG or JPEG) to place back for handoff
                   --place, or the file to attach for `attach add`.
-  --add           Field type to create for form: text, checkbox or dropdown.
-                  Needs --page, --rect and --name. For bookmarks, adds an entry.
-                  For links, adds a link annotation.
+  --add           Field type to create for form: text, checkbox, dropdown,
+                  radio or pushbutton. Needs --page, --rect and --name. For
+                  bookmarks, adds an entry. For links, adds a link annotation.
   --value         Initial value for form --add. Checkbox takes on or off.
+                  Radio takes the button's option value; pushbutton takes its
+                  caption.
   --option        One dropdown option; repeat for each option. Used with
                   form --add dropdown.
+  --url           http:// or https:// URL a pushbutton's /SubmitForm action
+                  posts to. Used with form --add pushbutton; nothing is sent
+                  by Libellus.
   --fill          name=value for an existing field; repeat for several. Writes
                   /V and regenerates the appearance. Used by form.
   --calc          target=expression in simplified field notation, such as
@@ -3954,6 +3961,7 @@ fn parse_form(tokens: &[OsString]) -> Result<FormArgs, Failure> {
     let mut add_name: Option<String> = None;
     let mut add_value: Option<String> = None;
     let mut add_options: Vec<String> = Vec::new();
+    let mut add_url: Option<String> = None;
     let mut font_size: Option<f64> = None;
     let mut fills: Vec<(String, String)> = Vec::new();
     let mut calcs: Vec<String> = Vec::new();
@@ -3970,7 +3978,7 @@ fn parse_form(tokens: &[OsString]) -> Result<FormArgs, Failure> {
                 let value = utf8_after(&mut scanner, "--add")?;
                 let kind = FieldKind::parse(&value).ok_or_else(|| {
                     Failure::usage(format!(
-                        "`{value}` is not a field type. Give text, checkbox or dropdown."
+                        "`{value}` is not a field type. Give text, checkbox, dropdown, radio or pushbutton."
                     ))
                 })?;
                 add_kind = Some(kind);
@@ -3980,6 +3988,9 @@ fn parse_form(tokens: &[OsString]) -> Result<FormArgs, Failure> {
             Token::Flag("--name") => add_name = Some(utf8_after(&mut scanner, "--name")?),
             Token::Flag("--value") => add_value = Some(utf8_after(&mut scanner, "--value")?),
             Token::Flag("--option") => add_options.push(utf8_after(&mut scanner, "--option")?),
+            Token::Flag("--url") | Token::Flag("--submit-url") => {
+                add_url = Some(utf8_after(&mut scanner, "--url")?)
+            }
             Token::Flag("--font-size") => {
                 font_size = Some(number_after(&mut scanner, "--font-size", 4.0, 72.0, "points")?);
             }
@@ -4020,6 +4031,7 @@ fn parse_form(tokens: &[OsString]) -> Result<FormArgs, Failure> {
             || add_name.is_some()
             || add_value.is_some()
             || !add_options.is_empty()
+            || add_url.is_some()
             || font_size.is_some()
             || !fills.is_empty()
             || !calcs.is_empty()
@@ -4104,6 +4116,7 @@ fn parse_form(tokens: &[OsString]) -> Result<FormArgs, Failure> {
                 value: add_value,
                 options: add_options,
                 font_size: font_size.unwrap_or(DEFAULT_FORM_FONT_SIZE),
+                submit_url: add_url,
             })
         }
         None => {
@@ -4112,10 +4125,11 @@ fn parse_form(tokens: &[OsString]) -> Result<FormArgs, Failure> {
                 || add_name.is_some()
                 || add_value.is_some()
                 || !add_options.is_empty()
+                || add_url.is_some()
                 || font_size.is_some()
             {
                 return Err(Failure::usage(
-                    "--page, --rect, --name, --value, --option and --font-size belong to form --add.",
+                    "--page, --rect, --name, --value, --option, --url and --font-size belong to form --add.",
                 ));
             }
             None
@@ -7492,6 +7506,43 @@ mod tests {
 
         let no_action = parse(argv(&["form", "in.pdf", "-o", "out.pdf"]));
         assert_eq!(no_action.err().map(|failure| failure.exit_code()), Some(EXIT_USAGE));
+    }
+
+    #[test]
+    fn form_parses_a_radio_button_and_a_push_button_with_its_url() {
+        match parse(argv(&[
+            "form", "in.pdf", "--add", "radio", "--page", "1", "--rect", "10,20,24,34",
+            "--name", "plan", "--value", "Monthly", "-o", "out.pdf",
+        ])) {
+            Ok(Parsed::Run(Command::Form(args))) => {
+                let add = args.add.expect("an add");
+                assert_eq!(add.kind, FieldKind::Radio);
+                assert_eq!(add.name, "plan");
+                assert_eq!(add.value.as_deref(), Some("Monthly"));
+                assert_eq!(add.submit_url, None);
+            }
+            other => panic!("expected form, got {other:?}"),
+        }
+
+        match parse(argv(&[
+            "form", "in.pdf", "--add", "pushbutton", "--page", "1", "--rect", "10,20,90,40",
+            "--name", "send", "--value", "Send", "--url", "https://example.test/submit",
+            "-o", "out.pdf",
+        ])) {
+            Ok(Parsed::Run(Command::Form(args))) => {
+                let add = args.add.expect("an add");
+                assert_eq!(add.kind, FieldKind::PushButton);
+                assert_eq!(add.value.as_deref(), Some("Send"));
+                assert_eq!(add.submit_url.as_deref(), Some("https://example.test/submit"));
+            }
+            other => panic!("expected form, got {other:?}"),
+        }
+
+        let bad_kind = parse(argv(&[
+            "form", "in.pdf", "--add", "signature", "--page", "1", "--rect", "10,20,90,40",
+            "--name", "x", "-o", "out.pdf",
+        ]));
+        assert_eq!(bad_kind.err().map(|failure| failure.exit_code()), Some(EXIT_USAGE));
     }
 
     #[test]
