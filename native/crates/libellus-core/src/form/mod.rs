@@ -511,10 +511,10 @@ fn add_one(
     let index = spec
         .page
         .checked_sub(1)
-        .ok_or(FormRefusal::PageNotFound { page: spec.page })? as usize;
+        .ok_or_else(|| FormRefusal::PageNotFound { page: spec.page }.error())? as usize;
     let page_id = *page_ids
         .get(index)
-        .ok_or(FormRefusal::PageNotFound { page: spec.page })?;
+        .ok_or_else(|| FormRefusal::PageNotFound { page: spec.page }.error())?;
 
     let mut dict = Dictionary::new();
     dict.set(b"Type".as_slice(), name_object("Annot"));
@@ -620,7 +620,9 @@ fn fill_one(
             Ok(report_of("fill", &widget, fill.value.clone(), None, None))
         }
         "Ch" => {
-            let field = dictionary_of(doc, widget.field_id).unwrap_or_else(Dictionary::new);
+            let field = dictionary_of(doc, widget.field_id)
+                .cloned()
+                .unwrap_or_else(Dictionary::new);
             if let Some(options) = get_array(&field, b"Opt") {
                 let listed = options.iter().any(|option| {
                     string_bytes(option)

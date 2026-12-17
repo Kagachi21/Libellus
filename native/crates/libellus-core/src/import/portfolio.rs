@@ -76,7 +76,7 @@ pub fn add(doc: &mut Document, attachments: &[Attachment]) -> CoreResult<usize> 
                     let name = match &items[index] {
                         Object::String(bytes, _) => Some(textcodec::decode_pdf_text(bytes)),
                         other => match other.as_str() {
-                            Ok(text) => Some(text.to_string()),
+                            Ok(text) => Some(String::from_utf8_lossy(text).into_owned()),
                             Err(_) => None,
                         },
                     };
@@ -271,7 +271,7 @@ fn raw_entries(doc: &Document) -> Vec<(String, Object)> {
         let name = match &items[index] {
             Object::String(bytes, _) => textcodec::decode_pdf_text(bytes),
             other => match other.as_str() {
-                Ok(text) => text.to_string(),
+                Ok(text) => String::from_utf8_lossy(text).into_owned(),
                 Err(_) => String::new(),
             },
         };

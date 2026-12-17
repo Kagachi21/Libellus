@@ -45,7 +45,7 @@ pub fn subset(bytes: &[u8], text: &str) -> Result<SubsetFont, TextRefusal> {
 // Byte access
 // ---------------------------------------------------------------------------
 
-fn take(bytes: &[u8], at: usize, len: usize, table: &'static str) -> Result<&[u8], TextRefusal> {
+fn take<'a>(bytes: &'a [u8], at: usize, len: usize, table: &'static str) -> Result<&'a [u8], TextRefusal> {
     let end = at
         .checked_add(len)
         .ok_or(TextRefusal::TableDamaged(table))?;
@@ -344,10 +344,11 @@ impl<'a> Sfnt<'a> {
         let short = loca.last().copied().unwrap_or(0) / 2 <= u16::MAX as u32;
         let mut loca_bytes = Vec::new();
         for value in &loca {
+            let at = loca_bytes.len();
             if short {
-                put_u16(&mut loca_bytes, loca_bytes.len(), (value / 2) as u16);
+                put_u16(&mut loca_bytes, at, (value / 2) as u16);
             } else {
-                put_u32(&mut loca_bytes, loca_bytes.len(), *value);
+                put_u32(&mut loca_bytes, at, *value);
             }
         }
 
@@ -358,8 +359,9 @@ impl<'a> Sfnt<'a> {
             let advance = self.advance(original)?;
             let lsb = self.lsb(original)?;
             widths[new] = (advance as f64 * em_scale).round() as i64;
-            put_u16(&mut hmtx, hmtx.len(), advance);
-            put_u16(&mut hmtx, hmtx.len(), lsb as u16);
+            let at = hmtx.len();
+            put_u16(&mut hmtx, at, advance);
+            put_u16(&mut hmtx, at + 2, lsb as u16);
         }
 
         let count = originals.len();

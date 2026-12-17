@@ -9,6 +9,7 @@
 
 use std::collections::HashMap;
 use std::sync::mpsc::{Receiver, Sender};
+use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 
 use libellus_core::message::{Command, Event, JobPayload};
@@ -22,13 +23,28 @@ use libellus_core::{
 /// Starts the worker. It owns its own command receiver; `app.rs` routes
 /// `Run` and `Cancel` here and sends raster commands to the render worker.
 pub fn spawn(commands: Receiver<Command>, events: Sender<Event>) -> JoinHandle<()> {
+    let commands = Arc::new(Mutex::new(commands));
+    let fallback_commands = Arc::clone(&commands);
+    let fallback_events = events.clone();
     std::thread::Builder::new()
         .name("libellus-jobs".to_string())
-        .spawn(move || run(commands, events))
-        .unwrap_or_else(|_| std::thread::spawn(move || run(commands, events)))
+        .spawn(move || {
+            let commands = commands
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            run(&commands, events)
+        })
+        .unwrap_or_else(|_| {
+            std::thread::spawn(move || {
+                let commands = fallback_commands
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                run(&commands, fallback_events)
+            })
+        })
 }
 
-fn run(commands: Receiver<Command>, events: Sender<Event>) {
+fn run(commands: &Receiver<Command>, events: Sender<Event>) {
     let mut cancellations: HashMap<JobId, CancelToken> = HashMap::new();
 
     while let Ok(command) = commands.recv() {
@@ -227,11 +243,11 @@ fn split_to_dir(
             Ok(Some(_)) => written = written.saturating_add(1),
             Ok(None) => {}
             Err(error) => {
-                let mut error = error;
-                error = error.with_message(format!(
+                let message = format!(
                     "{}\nSome split files were written before this one failed.",
                     error.user_message()
-                ));
+                );
+                let error = error.with_message(message);
                 return failed(job_id, &error);
             }
         }

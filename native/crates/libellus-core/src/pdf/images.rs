@@ -172,11 +172,8 @@ fn build_document(images: &[RasterImage], dpi: u16) -> CoreResult<(Document, Vec
     let catalog_id = objects::add_object(&mut doc, objects::dict_object(catalog));
 
     objects::trailer_set(&mut doc, b"Root", objects::ref_of(catalog_id));
-    objects::trailer_set(
-        &mut doc,
-        b"Size",
-        objects::integer_object(doc.max_id.saturating_add(1) as i64),
-    );
+    let size = doc.max_id.saturating_add(1) as i64;
+    objects::trailer_set(&mut doc, b"Size", objects::integer_object(size));
 
     Ok((doc, page_ids))
 }

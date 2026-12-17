@@ -87,7 +87,7 @@ impl Condition {
                         negated = true;
                     }
                     let mut previous: Option<char> = None;
-                    for inner in chars.by_ref() {
+                    while let Some(inner) = chars.next() {
                         if inner == ']' {
                             break;
                         }

@@ -803,7 +803,7 @@ pub enum Modal {
     Capture,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct UiState {
     pub mode: Mode,
     pub modal: Option<Modal>,

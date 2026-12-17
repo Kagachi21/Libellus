@@ -31,7 +31,7 @@ pub use engine::{
     RECOGNITION_UNAVAILABLE,
 };
 pub use fontfit::{
-    fit_and_write, materialise, FontFitReport, OcrLayerSpec, RecognisedWord, FONT_FIT_LIMITATION,
+    fit_and_write, materialise, FontFitReport, OcrLayerSpec, FONT_FIT_LIMITATION,
     FONT_FIT_TOLERANCE_PT,
 };
 pub use text_layer::{

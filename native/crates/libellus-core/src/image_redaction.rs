@@ -433,7 +433,8 @@ pub(crate) fn decode_image(doc: &Document, id: ObjectId) -> CoreResult<DecodedIm
     let dict = objects::dictionary_of(doc, id)
         .ok_or_else(|| ImageRedactionRefusal::UnreadableContent.error())?
         .clone();
-    let Some(stream) = objects::as_stream(doc, &objects::ref_of(id)) else {
+    let id_ref = objects::ref_of(id);
+    let Some(stream) = objects::as_stream(doc, &id_ref) else {
         return Err(ImageRedactionRefusal::UnreadableContent.error());
     };
 

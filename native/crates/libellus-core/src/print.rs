@@ -22,6 +22,7 @@ use crate::geom::{ImpositionTransform, PdfRect};
 use crate::overlay::PageSelection;
 use crate::pdf::append::append_to_page;
 use crate::pdf::content::ContentBuilder;
+use crate::pdf::objects;
 use crate::pdf::objects::{
     add_object, array_from_rect, array_object, dict_get, dict_object, dictionary_mut,
     dictionary_of, integer_object, make_stream, name_object, object_at, real_object, ref_of,
@@ -503,13 +504,17 @@ fn page_content(doc: &Document, page_id: ObjectId) -> CoreResult<Vec<u8>> {
         None => return Ok(Vec::new()),
     };
     let items: Vec<&Object> = match resolve(doc, raw) {
-        Object::Array(items) => items.iter().collect(),
-        other => vec![other],
+        Some(Object::Array(items)) => items.iter().collect(),
+        Some(other) => vec![other],
+        None => {
+            return Err(CoreError::new(ErrorCode::Damaged)
+                .with_message("A page's /Contents names an object that does not exist."))
+        }
     };
     let mut out = Vec::new();
     for item in items {
         let stream = match resolve(doc, item) {
-            Object::Stream(stream) => stream,
+            Some(Object::Stream(stream)) => stream,
             _ => {
                 return Err(CoreError::new(ErrorCode::Damaged)
                     .with_message("A page's /Contents names something that is not a stream."))

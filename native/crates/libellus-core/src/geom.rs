@@ -22,7 +22,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::error::{CoreError, ErrorCode};
+use crate::error::{CoreError, CoreResult, ErrorCode};
 
 // ---------------------------------------------------------------------------
 // Rotation

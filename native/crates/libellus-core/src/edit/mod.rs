@@ -7,7 +7,7 @@
 
 mod paragraph;
 pub mod rtl;
-mod stream;
+pub(crate) mod stream;
 
 pub use paragraph::{materialise, EditReport, EditSpec};
 pub use rtl::{

@@ -22,21 +22,21 @@ impl TextProvider for Renderer {
                 .with_detail("call Renderer::open_source with the pinned bytes first")
         })?;
         let page = doc::page(document, index)?;
-        let text_page = page.text_page().map_err(|err| {
+        let text_page = page.text().map_err(|err| {
             CoreError::new(ErrorCode::Internal)
                 .with_message("pdfium could not read this page's text.")
                 .with_detail(err.to_string())
         })?;
 
         let mut chars = Vec::new();
-        for character in text_page.chars() {
+        for character in text_page.chars().iter() {
             let box_ = char_box(&character)?;
             chars.push(TextChar {
                 ch: character.unicode_char().unwrap_or('\u{fffd}'),
-                left: box_.left as f64,
-                bottom: box_.bottom as f64,
-                right: box_.right as f64,
-                top: box_.top as f64,
+                left: box_.left().value as f64,
+                bottom: box_.bottom().value as f64,
+                right: box_.right().value as f64,
+                top: box_.top().value as f64,
                 font_name: Some(character.font_name()),
                 font_size_pt: Some(character.unscaled_font_size().value as f64),
             });
@@ -47,7 +47,7 @@ impl TextProvider for Renderer {
 
 /// The one line that depends on the binding's char-box accessor. Its units are
 /// a `[VERIFY]` question recorded in `VERIFY.md`.
-fn char_box(character: &PdfPageTextChar) -> Result<PdfRect, CoreError> {
+fn char_box(character: &PdfPageTextChar<'_>) -> Result<PdfRect, CoreError> {
     character
         .loose_bounds()
         .or_else(|_| character.tight_bounds())

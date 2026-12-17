@@ -212,7 +212,7 @@ pub(crate) fn render_image(
     }
 
     let transform = context.transform();
-    let origin = image_origin(transform, placement, stamp.width_pt, stamp.height_pt);
+    let origin = image_origin(&transform, placement, stamp.width_pt, stamp.height_pt);
 
     let mut builder = ContentBuilder::new();
     builder.save_state();

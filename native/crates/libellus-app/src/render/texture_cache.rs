@@ -100,6 +100,15 @@ pub struct TextureCache<H> {
     capacity: usize,
 }
 
+impl<H> std::fmt::Debug for TextureCache<H> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TextureCache")
+            .field("slots", &self.slots.len())
+            .field("capacity", &self.capacity)
+            .finish()
+    }
+}
+
 impl<H> Default for TextureCache<H> {
     fn default() -> Self {
         Self::new()

@@ -12,6 +12,7 @@
 
 use std::collections::HashMap;
 use std::sync::mpsc::{Receiver, Sender};
+use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 
 use libellus_core::annot;
@@ -29,15 +30,30 @@ use crate::format;
 
 /// Starts the worker. The caller keeps only the app-side channel ends.
 pub fn spawn(commands: Receiver<Command>, events: Sender<Event>) -> JoinHandle<()> {
+    let commands = Arc::new(Mutex::new(commands));
+    let fallback_commands = Arc::clone(&commands);
+    let fallback_events = events.clone();
     std::thread::Builder::new()
         .name("libellus-render".to_string())
-        .spawn(move || run(commands, events))
+        .spawn(move || {
+            let commands = commands
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            run(&commands, events)
+        })
         // A thread that cannot be named is still a thread; the name is for
         // debugging a hung document, not a precondition for the viewer.
-        .unwrap_or_else(|_| std::thread::spawn(move || run(commands, events)))
+        .unwrap_or_else(|_| {
+            std::thread::spawn(move || {
+                let commands = fallback_commands
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                run(&commands, fallback_events)
+            })
+        })
 }
 
-fn run(commands: Receiver<Command>, events: Sender<Event>) {
+fn run(commands: &Receiver<Command>, events: Sender<Event>) {
     let mut renderer: Option<Renderer> = None;
     let mut cancellations: HashMap<libellus_core::JobId, libellus_core::CancelToken> =
         HashMap::new();

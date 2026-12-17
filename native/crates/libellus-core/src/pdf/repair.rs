@@ -392,7 +392,7 @@ fn scan_objects(bytes: &[u8]) -> Scanned {
         let mut parser = Cursor::new(bytes, body_start);
         match parse_indirect_object(&mut parser) {
             Some(object) if keep_recovered(&object) => {
-                objects.push(((number, generation), object));
+                objects.push(((number, generation as u16), object));
                 cursor.pos = parser.pos;
             }
             Some(_) => {

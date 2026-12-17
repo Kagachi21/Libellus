@@ -17,13 +17,14 @@ use crate::geometry;
 impl PageRasterizer for Renderer {
     fn page_box(&self, key: &SourceKey, index: u32) -> Result<PageBox, CoreError> {
         let mut cache = self.documents().borrow_mut();
+        let user_unit = cache.user_unit(key, index)?;
         let document = open_document(cache.get(key))?;
         let page = doc::page(document, index)?;
         geometry::page_box(
-            page.width() as f64,
-            page.height() as f64,
-            page.rotation().degrees() as i32,
-            page.user_unit(),
+            page.width().value as f64,
+            page.height().value as f64,
+            doc::page_rotation_degrees(&page)?,
+            user_unit,
         )
     }
 
@@ -52,23 +53,26 @@ impl PageRasterizer for Renderer {
         // The page's own /Rotate is folded first; the caller's rotation is
         // applied on top. Both fold through `Rotation`, never through local
         // arithmetic, so the result cannot disagree with the plan's.
-        let page_rotation = Rotation::from_degrees(page.rotation().degrees() as i32);
+        let page_rotation = Rotation::from_degrees(doc::page_rotation_degrees(&page)?);
         let drawn = page_rotation.add(rotation);
+        // 0.8.37 has no `set_target_dpi`; a scale factor of dpi/72 is the same
+        // points-to-pixels conversion. `do_rotate_constraints` only affects
+        // maximum-size constraints, none of which are set here.
         let config = PdfRenderConfig::new()
-            .set_target_dpi(dpi as u32)
-            .rotate(pdf_rotation(drawn));
+            .scale_page_by_factor(dpi as f32 / 72.0)
+            .rotate(pdf_rotation(drawn), false);
         let bitmap = page.render_with_config(&config).map_err(|err| {
             CoreError::new(ErrorCode::Internal)
                 .with_message("pdfium could not draw this page.")
                 .with_detail(err.to_string())
         })?;
 
-        let image = to_rgba8(
-            bitmap.width(),
-            bitmap.height(),
-            bitmap.stride(),
-            &bitmap.as_raw_bytes(),
-        )?;
+        let width = bitmap.width() as u32;
+        let height = bitmap.height() as u32;
+        // The bitmap buffer is packed BGRA (four bytes per pixel, no padding).
+        let stride = (width as usize).checked_mul(4).ok_or_else(too_large)?;
+        let bytes = bitmap.as_raw_bytes();
+        let image = to_rgba8(width, height, stride, &bytes)?;
         if !image.is_consistent() {
             return Err(CoreError::new(ErrorCode::Internal)
                 .with_message("The rendered page did not fit its own dimensions.")
@@ -83,7 +87,9 @@ impl PageRasterizer for Renderer {
     }
 }
 
-fn open_document(document: Option<&PdfDocument>) -> Result<&PdfDocument, CoreError> {
+fn open_document<'a>(
+    document: Option<&'a PdfDocument<'static>>,
+) -> Result<&'a PdfDocument<'static>, CoreError> {
     document.ok_or_else(|| {
         CoreError::new(ErrorCode::SourceMissing)
             .with_message("This page cannot be drawn because its document is not open.")
@@ -93,12 +99,12 @@ fn open_document(document: Option<&PdfDocument>) -> Result<&PdfDocument, CoreErr
 
 /// The native rotation enum has no relationship to ours; map the four values
 /// explicitly so no numeric conversion can invent a fifth.
-fn pdf_rotation(rotation: Rotation) -> PdfPageRotation {
+fn pdf_rotation(rotation: Rotation) -> PdfPageRenderRotation {
     match rotation {
-        Rotation::R0 => PdfPageRotation::Normal,
-        Rotation::R90 => PdfPageRotation::Rotate90,
-        Rotation::R180 => PdfPageRotation::Rotate180,
-        Rotation::R270 => PdfPageRotation::Rotate270,
+        Rotation::R0 => PdfPageRenderRotation::None,
+        Rotation::R90 => PdfPageRenderRotation::Degrees90,
+        Rotation::R180 => PdfPageRenderRotation::Degrees180,
+        Rotation::R270 => PdfPageRenderRotation::Degrees270,
     }
 }
 

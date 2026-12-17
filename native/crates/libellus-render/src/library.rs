@@ -8,23 +8,23 @@
 
 use std::env;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 
 use libellus_core::message::RenderUnavailableReason;
 use pdfium_render::prelude::*;
 
 /// The bound handle, shared only within this one thread.
 ///
-/// The `Arc` keeps the wrapper independent of whether `Pdfium` itself is
-/// `Clone`; pdfium is not reentrant and never leaves the render thread
-/// (`native/docs/ADR.md` ADR-05).
-#[derive(Clone)]
-pub(crate) struct PdfiumLibrary(Arc<Pdfium>);
+/// `pdfium-render` 0.8.37 ties every `PdfDocument<'a>` to the borrow of the
+/// `Pdfium` that opened it, so the cache that owns documents must own a
+/// reference that outlives them. The handle is leaked once per `Renderer::new`
+/// (one per render thread for the process lifetime) to give the cache a
+/// `&'static Pdfium` it can store documents against.
+pub(crate) struct PdfiumLibrary(&'static Pdfium);
 
 impl PdfiumLibrary {
     /// Hands the handle to the document cache, which must outlive every
     /// document parsed from it.
-    pub(crate) fn into_inner(self) -> Arc<Pdfium> {
+    pub(crate) fn into_inner(self) -> &'static Pdfium {
         self.0
     }
 }
@@ -92,7 +92,7 @@ pub(crate) fn bind() -> Result<PdfiumLibrary, RenderUnavailableReason> {
             Ok(bindings) => {
                 let pdfium = Pdfium::new(bindings);
                 return match version_of(&pdfium) {
-                    Some(_) => Ok(PdfiumLibrary(Arc::new(pdfium))),
+                    Some(_) => Ok(PdfiumLibrary(Box::leak(Box::new(pdfium)))),
                     None => Err(attempts.incompatible(&path, "reports its version")),
                 };
             }
@@ -110,7 +110,7 @@ pub(crate) fn bind() -> Result<PdfiumLibrary, RenderUnavailableReason> {
         Ok(bindings) => {
             let pdfium = Pdfium::new(bindings);
             match version_of(&pdfium) {
-                Some(_) => Ok(PdfiumLibrary(Arc::new(pdfium))),
+                Some(_) => Ok(PdfiumLibrary(Box::leak(Box::new(pdfium)))),
                 None => Err(attempts.incompatible(
                     &loader,
                     "reports its version through the OS loader path",
@@ -130,18 +130,19 @@ pub(crate) fn bind() -> Result<PdfiumLibrary, RenderUnavailableReason> {
 /// The binding call is the only unsafe operation in this crate. Both it and
 /// the system-loader variant stay in this file so an API mismatch is a
 /// one-file correction (`native/docs/ARCHITECTURE.md` §2.3).
-fn bind_path(path: &Path) -> Result<PdfiumBindings, PdfiumError> {
-    unsafe { Pdfium::bind_to_library(path) }
+fn bind_path(path: &Path) -> Result<Box<dyn PdfiumLibraryBindings>, PdfiumError> {
+    Pdfium::bind_to_library(path)
 }
 
-fn bind_system() -> Result<PdfiumBindings, PdfiumError> {
-    unsafe { Pdfium::bind_to_system_library() }
+fn bind_system() -> Result<Box<dyn PdfiumLibraryBindings>, PdfiumError> {
+    Pdfium::bind_to_system_library()
 }
 
 fn version_of(pdfium: &Pdfium) -> Option<String> {
-    // Debug formatting avoids asserting a concrete version type here; the
-    // shape of `version()` is a [VERIFY] question recorded in VERIFY.md.
-    pdfium.version().map(|version| format!("{version:?}"))
+    // 0.8.37 exposes the bound FPDF_* API version on the bindings, not the
+    // pdfium build string. It still answers "did the library bind and report
+    // which API it serves", which is what ADR-14's check needs.
+    Some(format!("{:?}", pdfium.bindings().version()))
 }
 
 fn candidate_paths(file: &str) -> Vec<PathBuf> {

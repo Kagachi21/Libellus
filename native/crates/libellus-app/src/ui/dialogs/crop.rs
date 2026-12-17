@@ -95,10 +95,8 @@ pub fn show(ui: &mut egui::Ui, state: &mut AppState) {
 
     ui.add_space(theme::SPACE_4);
     if ui.button("Stage crop").clicked() {
-        let outcome = {
-            let Some(tab) = state.active_tab() else {
-                Err("Open a document first.".to_string())
-            };
+        let outcome = match state.active_tab() {
+            Some(tab) => {
             let page_count = tab.model().page_count() as u32;
             let pages = parse_pages(&state.ui.crop_pages, page_count);
             let request = if state.ui.crop_reset {
@@ -120,6 +118,8 @@ pub fn show(ui: &mut egui::Ui, state: &mut AppState) {
                 })
             };
             pages.and_then(|pages| request.map(|request| (pages, request)))
+            }
+            None => Err("Open a document first.".to_string()),
         };
 
         match outcome {

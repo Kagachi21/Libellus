@@ -114,7 +114,7 @@ pub fn import_source(
                 id: nm.clone(),
                 rect: annotation.rect,
             };
-            for uid in uids {
+            for &uid in &uids {
                 let footprints = model.annots.entry(uid).or_default();
                 if !footprints.iter().any(|known| known.id == nm) {
                     footprints.push(footprint.clone());

@@ -507,7 +507,7 @@ fn js_expr(expr: &Expr) -> String {
             "ROUND" => {
                 if args.len() == 2 {
                     format!(
-                        "(function(){var f=Math.pow(10,{});return Math.round({}*f)/f;})()",
+                        "(function(){{var f=Math.pow(10,{});return Math.round({}*f)/f;}})()",
                         js_expr(&args[1]),
                         js_expr(&args[0])
                     )

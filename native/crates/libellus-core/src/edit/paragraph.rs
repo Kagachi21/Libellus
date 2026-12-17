@@ -351,7 +351,7 @@ fn font_resource(
         .error());
     }
 
-    let widths = objects::get_array(font, b"Widths")
+    let widths: Vec<i64> = objects::get_array(font, b"Widths")
         .map(|items| items.iter().filter_map(object_number).map(|value| value as i64).collect())
         .unwrap_or_default();
     if widths.is_empty() {

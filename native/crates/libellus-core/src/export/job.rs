@@ -280,7 +280,7 @@ pub fn prepare(
                 let image = raster.rasterize(&page.key, page.index, spec.dpi, page.rotation)?;
                 let bytes = crate::pdf::xobject::encode_png(&image)?;
                 files.push(ExportFile {
-                    path: page_path(&spec.destination, &spec.stem, done + 1, total, "png"),
+                    path: page_path(&spec.destination, &spec.stem, done + 1, total as usize, "png"),
                     bytes,
                     policy: spec.policy,
                 });
@@ -304,7 +304,7 @@ pub fn prepare(
                 let image = raster.rasterize(&page.key, page.index, spec.dpi, page.rotation)?;
                 let bytes = encode_jpeg(&image, spec.jpeg_quality)?;
                 files.push(ExportFile {
-                    path: page_path(&spec.destination, &spec.stem, done + 1, total, "jpg"),
+                    path: page_path(&spec.destination, &spec.stem, done + 1, total as usize, "jpg"),
                     bytes,
                     policy: spec.policy,
                 });

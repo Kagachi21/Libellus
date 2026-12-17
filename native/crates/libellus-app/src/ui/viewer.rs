@@ -266,7 +266,7 @@ pub fn show(ctx: &egui::Context, state: &mut AppState, viewer: &mut ViewerState)
                             ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
                         }
                         if response.dragged() || response.drag_released() {
-                            if let Some(pointer) = response.interact_pos() {
+                            if let Some(pointer) = response.interact_pointer_pos() {
                                 state.capture_mark_point(
                                     page.0,
                                     response.rect,
@@ -320,7 +320,7 @@ pub fn find_bar(ctx: &egui::Context, state: &mut AppState) {
         .exact_height(44.0)
         .show(ctx, |ui| {
             if state.ui.find.focus_pending {
-                ui.ctx().request_focus(query_id);
+                ui.ctx().memory_mut(|memory| memory.request_focus(query_id));
                 state.ui.find.focus_pending = false;
             }
             ui.horizontal_centered(|ui| {
@@ -430,8 +430,8 @@ fn layout(
     let first = plan[0].4;
     let first_rotation = drawn_rotation(tab, first.rotation, plan[0].3);
     let first_base = base_size(first, first_rotation);
-    let fit_width = usable / first_base.0.max(1.0);
-    let fit_page = fit_width.min(usable / first_base.1.max(1.0));
+    let fit_width = usable / (first_base.0.max(1.0) as f32);
+    let fit_page = fit_width.min(usable / (first_base.1.max(1.0) as f32));
     let scale = match zoom {
         crate::ui::tabs::Zoom::FitWidth => fit_width,
         crate::ui::tabs::Zoom::FitPage => fit_page,

@@ -91,7 +91,7 @@ pub fn show(ui: &mut egui::Ui, page: PagePaint<'_>) -> egui::Response {
                     .size(theme::TYPE_SMALL)
                     .color(theme::PAGE),
             )
-            .wrap(false),
+            .wrap_mode(egui::TextWrapMode::Truncate),
         );
         return response;
     } else {
@@ -103,7 +103,7 @@ pub fn show(ui: &mut egui::Ui, page: PagePaint<'_>) -> egui::Response {
                     .size(theme::TYPE_SMALL)
                     .color(palette.text_muted),
             )
-            .wrap(false),
+            .wrap_mode(egui::TextWrapMode::Truncate),
         );
     }
 
@@ -216,8 +216,7 @@ fn paint_capture(
     };
     for pair in capture.points.windows(2) {
         painter.line_segment(
-            to_screen(pair[0]),
-            to_screen(pair[1]),
+            [to_screen(pair[0]), to_screen(pair[1])],
             egui::Stroke::new(2.0, stroke),
         );
     }

@@ -62,18 +62,12 @@ pub fn show(ui: &mut egui::Ui, state: &mut AppState) {
     }
 
     if ui.button("Copy page text").clicked() {
-        // [VERIFY] `Output::copied_text` is egui's dependency-free clipboard
-        // route. If the pinned egui moved it, the fallback is the platform
-        // clipboard crate, which this build deliberately does not depend on.
-        ui.ctx().output_mut(|output| output.copied_text = text.clone());
+        ui.ctx().copy_text(text.clone());
     }
     ui.add_space(theme::SPACE_2);
-    ui.add(
-        egui::ScrollArea::vertical()
-            .max_height(280.0)
-            .show(ui, |ui| {
-                ui.label(text);
-            })
-            .inner,
-    );
+    egui::ScrollArea::vertical()
+        .max_height(280.0)
+        .show(ui, |ui| {
+            ui.label(text);
+        });
 }
