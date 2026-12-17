@@ -83,6 +83,61 @@ pub fn show(ui: &mut egui::Ui, state: &mut AppState) {
         ui.label(egui::RichText::new(notice).color(ui.visuals().error_fg_color));
     }
 
+    // Preview: the imposition plan the current form describes. Built from the
+    // same job the write would queue, so it cannot show a different job.
+    ui.add_space(theme::SPACE_3);
+    ui.label(egui::RichText::new("Pratinjau").strong());
+    let sheet_name = state.ui.print.sheet.to_uppercase();
+    let orientation_name = state.ui.print.orientation.clone();
+    match state.print_plan() {
+        Err(reason) => {
+            ui.label(
+                egui::RichText::new(format!("Pratinjau belum bisa dibuat: {reason}"))
+                    .size(theme::TYPE_SMALL),
+            );
+        }
+        Ok(plan) => {
+            ui.label(
+                egui::RichText::new(format!(
+                    "{} halaman → {} lembar {} {}",
+                    plan.selected_pages,
+                    plan.sheets.len(),
+                    sheet_name,
+                    orientation_name
+                ))
+                .size(theme::TYPE_SMALL),
+            );
+            ui.add_space(6.0);
+            let dark = ui.visuals().dark_mode;
+            egui::ScrollArea::vertical()
+                .id_salt("print-preview-scroll")
+                .max_height(230.0)
+                .show(ui, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        for sheet in plan.sheets.iter().take(24) {
+                            draw_sheet(ui, sheet, dark);
+                            ui.add_space(6.0);
+                        }
+                        if plan.sheets.len() > 24 {
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "… dan {} lembar lagi",
+                                    plan.sheets.len() - 24
+                                ))
+                                .size(theme::TYPE_SMALL),
+                            );
+                        }
+                    });
+                });
+            ui.label(
+                egui::RichText::new(
+                    "Pratinjau tidak menulis file. Tekan Write print-ready PDF untuk menulisnya.",
+                )
+                .size(theme::TYPE_SMALL),
+            );
+        }
+    }
+
     ui.add_space(theme::SPACE_3);
     if ui.button("Write print-ready PDF").clicked() {
         match state.queue_print() {
@@ -98,6 +153,73 @@ pub fn show(ui: &mut egui::Ui, state: &mut AppState) {
             }
         }
     }
+}
+
+/// Paints one preview sheet: its grid and the page number in each slot. An
+/// empty slot is drawn as a dash, which is how a booklet's blank half-sheet
+/// reads.
+fn draw_sheet(ui: &mut egui::Ui, sheet: &libellus_core::print::SheetPlan, dark: bool) {
+    let p = theme::palette(dark);
+    let width = 150.0_f32.min(ui.available_width()).max(80.0);
+    let aspect = (sheet.height_pt / sheet.width_pt) as f32;
+    let height = (width * aspect).clamp(60.0, 260.0);
+    ui.vertical(|ui| {
+        let (rect, _) = ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::hover());
+        let painter = ui.painter_at(rect);
+        painter.rect_filled(rect, 4.0, p.surface_2);
+        painter.rect_stroke(rect, 4.0, egui::Stroke::new(1.0, p.line), egui::StrokeKind::Inside);
+        let inner = rect.shrink(5.0);
+        let columns = sheet.columns.max(1);
+        let rows = sheet.rows.max(1);
+        let cell_w = inner.width() / columns as f32;
+        let cell_h = inner.height() / rows as f32;
+        for row in 0..rows {
+            for column in 0..columns {
+                let min = egui::pos2(
+                    inner.left() + column as f32 * cell_w,
+                    inner.top() + row as f32 * cell_h,
+                );
+                let cell =
+                    egui::Rect::from_min_size(min, egui::vec2(cell_w, cell_h)).shrink(1.5);
+                painter.rect_filled(cell, 2.0, p.surface);
+                painter.rect_stroke(
+                    cell,
+                    2.0,
+                    egui::Stroke::new(1.0, p.line),
+                    egui::StrokeKind::Inside,
+                );
+                let slot = sheet
+                    .slots
+                    .iter()
+                    .find(|slot| slot.column == column && slot.row == row);
+                match slot {
+                    Some(slot) => {
+                        painter.text(
+                            cell.center(),
+                            egui::Align2::CENTER_CENTER,
+                            slot.page.to_string(),
+                            egui::FontId::proportional(12.0),
+                            p.text,
+                        );
+                    }
+                    None => {
+                        painter.text(
+                            cell.center(),
+                            egui::Align2::CENTER_CENTER,
+                            "–",
+                            egui::FontId::proportional(12.0),
+                            p.text_faint,
+                        );
+                    }
+                }
+            }
+        }
+        ui.label(
+            egui::RichText::new(format!("Lembar {}", sheet.number))
+                .size(11.0)
+                .color(p.text_muted),
+        );
+    });
 }
 
 fn mark_label(value: &str) -> String {

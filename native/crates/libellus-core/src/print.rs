@@ -310,6 +310,83 @@ pub fn preflight(
     Ok(findings)
 }
 
+/// One occupied slot on a preview sheet.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SheetSlot {
+    /// 1-based output page number placed in this slot.
+    pub page: u32,
+    pub column: u32,
+    pub row: u32,
+}
+
+/// One sheet of the imposition, as a preview draws it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SheetPlan {
+    /// 1-based sheet number.
+    pub number: u32,
+    pub width_pt: f64,
+    pub height_pt: f64,
+    pub columns: u32,
+    pub rows: u32,
+    /// Only the occupied slots; an empty slot is a blank half-sheet, which a
+    /// booklet produces when the selected page count is odd.
+    pub slots: Vec<SheetSlot>,
+}
+
+/// What a job would produce, computed without touching a document.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PrintPlan {
+    pub selected_pages: u32,
+    pub sheets: Vec<SheetPlan>,
+}
+
+/// The sheet order a job produces: which selected page lands in which slot.
+///
+/// `selected` holds 1-based output page numbers in print order, exactly the
+/// order `impose` receives as page ids. `impose` and this function apply the
+/// same booklet order and grid, so a preview cannot disagree with the file.
+pub fn plan(selected: &[u32], job: &PrintJob) -> PrintPlan {
+    let order: Vec<Option<u32>> = if job.booklet {
+        PrintJob::booklet_order(selected.len())
+            .into_iter()
+            .map(|index| index.and_then(|at| selected.get(at as usize).copied()))
+            .collect()
+    } else {
+        selected.iter().copied().map(Some).collect()
+    };
+    let grid = job.grid();
+    let per_sheet = grid.per_sheet() as usize;
+    let sheet_count = order.len().div_ceil(per_sheet).max(1);
+    let (width_pt, height_pt) = job.sheet_size();
+    let mut sheets = Vec::with_capacity(sheet_count);
+    for sheet in 0..sheet_count {
+        let mut slots = Vec::new();
+        for slot in 0..per_sheet {
+            let at = sheet * per_sheet + slot;
+            let Some(page) = order.get(at).copied().flatten() else {
+                continue;
+            };
+            slots.push(SheetSlot {
+                page,
+                column: u32::try_from(slot % grid.columns as usize).unwrap_or(0),
+                row: u32::try_from(slot / grid.columns as usize).unwrap_or(0),
+            });
+        }
+        sheets.push(SheetPlan {
+            number: u32::try_from(sheet).unwrap_or(u32::MAX).saturating_add(1),
+            width_pt,
+            height_pt,
+            columns: grid.columns,
+            rows: grid.rows,
+            slots,
+        });
+    }
+    PrintPlan {
+        selected_pages: u32::try_from(selected.len()).unwrap_or(u32::MAX),
+        sheets,
+    }
+}
+
 /// Replaces the document's page tree with imposed sheets.
 ///
 /// The returned ids are the sheet pages, in sheet order. The caller puts them
@@ -631,5 +708,72 @@ mod tests {
         );
         assert!(NUp::parse("5x1").is_none());
         assert!(NUp::parse("2-2").is_none());
+    }
+
+    #[test]
+    fn a_two_by_two_job_plans_its_sheets_and_slots() {
+        let job = PrintJob {
+            sheet: SheetSize::A4,
+            orientation: Orientation::Portrait,
+            nup: NUp::new(2, 2).expect("grid"),
+            booklet: false,
+            marks: Marks::None,
+            pages: PageSelection::All,
+        };
+        let plan = plan(&[1, 2, 3, 4, 5], &job);
+        assert_eq!(plan.selected_pages, 5);
+        assert_eq!(plan.sheets.len(), 2);
+        let first = &plan.sheets[0];
+        assert_eq!(first.columns, 2);
+        assert_eq!(first.rows, 2);
+        assert_eq!(first.slots.len(), 4);
+        assert_eq!(
+            first.slots.iter().map(|slot| (slot.page, slot.column, slot.row)).collect::<Vec<_>>(),
+            vec![(1, 0, 0), (2, 1, 0), (3, 0, 1), (4, 1, 1)]
+        );
+        let second = &plan.sheets[1];
+        assert_eq!(second.slots.len(), 1);
+        assert_eq!(second.slots[0].page, 5);
+        assert_eq!(second.slots[0].column, 0);
+        assert_eq!(second.slots[0].row, 0);
+    }
+
+    #[test]
+    fn a_booklet_plan_puts_the_last_page_first_and_leaves_the_odd_slot_blank() {
+        let job = PrintJob {
+            sheet: SheetSize::A4,
+            orientation: Orientation::Portrait,
+            nup: NUp::new(4, 4).expect("grid"),
+            booklet: true,
+            marks: Marks::None,
+            pages: PageSelection::All,
+        };
+        let plan = plan(&[1, 2, 3], &job);
+        assert_eq!(plan.sheets.len(), 2);
+        for sheet in &plan.sheets {
+            assert_eq!((sheet.columns, sheet.rows), (2, 1));
+            assert_eq!(sheet.width_pt, 841.89, "a booklet is always landscape");
+        }
+        let first: Vec<u32> = plan.sheets[0].slots.iter().map(|slot| slot.page).collect();
+        assert_eq!(first, vec![1, 3]);
+        let second: Vec<u32> = plan.sheets[1].slots.iter().map(|slot| slot.page).collect();
+        assert_eq!(second, vec![2], "the fourth slot of a three-page booklet is blank");
+    }
+
+    #[test]
+    fn a_plan_of_no_selected_pages_still_reports_one_blank_sheet() {
+        let job = PrintJob {
+            sheet: SheetSize::Letter,
+            orientation: Orientation::Landscape,
+            nup: NUp::new(1, 1).expect("grid"),
+            booklet: false,
+            marks: Marks::None,
+            pages: PageSelection::All,
+        };
+        let plan = plan(&[], &job);
+        assert_eq!(plan.selected_pages, 0);
+        assert_eq!(plan.sheets.len(), 1);
+        assert!(plan.sheets[0].slots.is_empty());
+        assert_eq!((plan.sheets[0].width_pt, plan.sheets[0].height_pt), (792.0, 612.0));
     }
 }

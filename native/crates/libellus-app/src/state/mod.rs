@@ -1021,11 +1021,11 @@ impl AppState {
     ///
     /// The dialog resolves every core enum before a job exists, so a bad grid or
     /// page range leaves the document and the job slot untouched.
-    pub fn queue_print(&mut self) -> Result<(), String> {
-        if self.job.is_some() {
-            return Err("A job is already running. Wait for it to finish.".to_string());
-        }
-        let form = self.ui.print.clone();
+    /// Builds the print job the form describes, with the 0-based selected
+    /// page indices. The preview and the write both call this, so a preview
+    /// cannot show a different job from the one that would be written.
+    fn print_job_from_form(&self) -> Result<(PrintJob, Vec<u32>), String> {
+        let form = &self.ui.print;
         let sheet = SheetSize::parse(&form.sheet)
             .ok_or_else(|| "Choose A4, Letter or A3.".to_string())?;
         let orientation = Orientation::parse(&form.orientation)
@@ -1034,30 +1034,55 @@ impl AppState {
             .ok_or_else(|| "N-up must be columns x rows, from 1x1 to 4x4.".to_string())?;
         let marks = Marks::parse(&form.marks)
             .ok_or_else(|| "Choose no marks or crop marks.".to_string())?;
-        let destination = PathBuf::from(form.output.trim());
+        let tab = self
+            .active_tab()
+            .ok_or_else(|| "Open a document first.".to_string())?;
+        let page_count = tab.model().page_count() as u32;
+        let indices = if form.pages.trim().is_empty() {
+            (0..page_count).collect::<Vec<u32>>()
+        } else {
+            crop::parse_pages(&form.pages, page_count)?
+        };
+        if indices.is_empty() {
+            return Err("Choose at least one page to print.".to_string());
+        }
+        let job = PrintJob {
+            sheet,
+            orientation,
+            nup,
+            booklet: form.booklet,
+            marks,
+            pages: PageSelection::Indices(indices.iter().copied().collect()),
+        };
+        Ok((job, indices))
+    }
+
+    /// The imposition plan the current form would write, for the preview.
+    ///
+    /// Read-only: nothing is parsed from a PDF and nothing is written. The
+    /// order comes from `print::plan`, the same booklet and grid rules
+    /// `impose` applies.
+    pub fn print_plan(&self) -> Result<libellus_core::print::PrintPlan, String> {
+        let (job, indices) = self.print_job_from_form()?;
+        let selected: Vec<u32> = indices
+            .iter()
+            .map(|index| index.saturating_add(1))
+            .collect();
+        Ok(libellus_core::print::plan(&selected, &job))
+    }
+
+    pub fn queue_print(&mut self) -> Result<(), String> {
+        if self.job.is_some() {
+            return Err("A job is already running. Wait for it to finish.".to_string());
+        }
+        let destination = PathBuf::from(self.ui.print.output.trim());
         Self::validate_output_path(&destination, "output")?;
+        let (job, _indices) = self.print_job_from_form()?;
 
         let prepared = {
             let tab = self
                 .active_tab()
                 .ok_or_else(|| "Open a document first.".to_string())?;
-            let page_count = tab.model().page_count() as u32;
-            let indices = if form.pages.trim().is_empty() {
-                (0..page_count).collect::<Vec<u32>>()
-            } else {
-                crop::parse_pages(&form.pages, page_count)?
-            };
-            if indices.is_empty() {
-                return Err("Choose at least one page to print.".to_string());
-            }
-            let job = PrintJob {
-                sheet,
-                orientation,
-                nup,
-                booklet: form.booklet,
-                marks,
-                pages: PageSelection::Indices(indices.into_iter().collect()),
-            };
             let mut materialisation = Self::tab_materialisation(tab, &self.pending_crops, &self.pending_edits);
             materialisation.print = Some(job);
             (Box::new(tab.model().clone()), Box::new(materialisation), tab.id())
@@ -4083,6 +4108,32 @@ mod tests {
             detail: None,
         });
         assert!(matches!(state.screen(), Screen::StartupError(_)));
+    }
+
+    #[test]
+    fn the_print_preview_uses_the_same_job_the_write_would_queue() {
+        let mut state = state_with_a_document();
+        let total = state.active_tab().unwrap().model().page_count() as u32;
+        state.ui.print.nup = "2x2".to_string();
+        state.ui.print.pages = String::new();
+
+        let plan = state.print_plan().expect("plan");
+        assert_eq!(plan.selected_pages, total);
+        assert_eq!(plan.sheets.len(), (total as usize).div_ceil(4));
+        assert_eq!(plan.sheets[0].slots[0].page, 1);
+
+        state.ui.print.booklet = true;
+        state.ui.print.pages = "1".to_string();
+        let plan = state.print_plan().expect("plan");
+        assert_eq!(plan.sheets.len(), 1);
+        assert_eq!(plan.sheets[0].slots.len(), 1);
+        assert_eq!((plan.sheets[0].columns, plan.sheets[0].rows), (2, 1));
+
+        state.ui.print.nup = "9x9".to_string();
+        assert!(
+            state.print_plan().is_err(),
+            "a bad grid is refused before a job exists"
+        );
     }
 
     #[test]
