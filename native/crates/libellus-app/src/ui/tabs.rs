@@ -38,6 +38,7 @@ use libellus_core::media::MediaItem;
 use libellus_core::pdf::metadata::InfoRead;
 use libellus_core::plan::{DocumentModel, Uid};
 use libellus_core::session::Session;
+use libellus_core::source::SourceKey;
 use libellus_core::traits::{PageBox, TextLine};
 
 use crate::format;
@@ -163,10 +164,11 @@ pub struct Tab {
     /// Core's FR-88 inventory. The viewer paints these labels and never uses
     /// the rectangles to attempt playback or 3D rendering.
     media: Vec<MediaItem>,
-    /// Page geometry from the renderer, keyed by source page index. The viewer
-    /// uses it for proportions before the first raster; keying by source index
-    /// keeps it valid when the plan is reordered.
-    page_boxes: HashMap<u32, PageBox>,
+    /// Page geometry from the renderer, keyed by source and source page index.
+    /// The viewer uses it for proportions before the first raster; keying by
+    /// source keeps it valid when the plan is reordered, and the source key
+    /// keeps a page inserted from another file from reading this file's box.
+    page_boxes: HashMap<(SourceKey, u32), PageBox>,
     /// Extracted text by source page index, for the selection panel.
     text_pages: HashMap<u32, Vec<TextLine>>,
     /// Which source page the text panel is showing.
@@ -317,17 +319,18 @@ impl Tab {
         self.media = items;
     }
 
-    pub fn set_page_boxes(&mut self, boxes: Vec<PageBox>) {
-        self.page_boxes = boxes
-            .into_iter()
-            .enumerate()
-            .map(|(index, box_)| (index as u32, box_))
-            .collect();
+    /// Records the renderer's geometry for one source's pages. A second call
+    /// for another source adds to the map instead of replacing it, because a
+    /// plan can hold pages from more than one file after an insert.
+    pub fn set_page_boxes(&mut self, key: &SourceKey, boxes: Vec<PageBox>) {
+        for (index, box_) in boxes.into_iter().enumerate() {
+            self.page_boxes.insert((key.clone(), index as u32), box_);
+        }
     }
 
     /// The renderer's box for a source page, independent of plan order.
-    pub fn page_box(&self, source_index: u32) -> Option<PageBox> {
-        self.page_boxes.get(&source_index).copied()
+    pub fn page_box(&self, key: &SourceKey, source_index: u32) -> Option<PageBox> {
+        self.page_boxes.get(&(key.clone(), source_index)).copied()
     }
 
     /// The source page whose text the selection panel shows.

@@ -313,6 +313,29 @@ impl ToolKind {
     }
 }
 
+/// Fields for the Insert pages dialog.
+///
+/// `after_page` is 1-based; empty means "at the end". `pages` is 1-based ranges
+/// in the file being inserted; empty means every page of that file.
+#[derive(Debug, Clone)]
+pub struct InsertPagesForm {
+    pub path: String,
+    pub pages: String,
+    pub after_page: String,
+    pub notice: Option<String>,
+}
+
+impl InsertPagesForm {
+    pub fn new() -> Self {
+        Self {
+            path: String::new(),
+            pages: String::new(),
+            after_page: String::new(),
+            notice: None,
+        }
+    }
+}
+
 /// Fields for the Tools dialog.
 ///
 /// Values stay as strings until submission. A half-typed page range or quality
@@ -764,6 +787,8 @@ pub enum Modal {
     /// Save or Save a copy. The same dialog with a different default path and
     /// origin rule, so there is one writer and one collision choice.
     Save,
+    /// Insert pages from another file at a position in the plan.
+    InsertPages,
     /// Crop margins staged for the next save. Cropping changes the `/CropBox`
     /// only; the dialog says so because a crop is not a redaction.
     Crop,
@@ -870,6 +895,8 @@ pub struct UiState {
     /// The one Tools dialog's fields, kept between tool switches so a path typed
     /// for a merge is still there after checking a split range.
     pub tools: ToolsForm,
+    /// One insertion queued from the Insert pages dialog, awaiting its file.
+    pub insert_pages: InsertPagesForm,
     pub import: ImportForm,
     pub capture: CaptureForm,
     pub scan: ScanForm,
@@ -936,6 +963,7 @@ impl UiState {
             mark_capture: MarkCapture::default(),
             overlay: OverlayForm::new(),
             tools: ToolsForm::new(),
+            insert_pages: InsertPagesForm::new(),
             import: ImportForm::new(),
             capture: CaptureForm::new(),
             scan: ScanForm::new(),

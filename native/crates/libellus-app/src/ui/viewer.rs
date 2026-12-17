@@ -58,7 +58,8 @@ pub fn plan_pages(tab: &Tab) -> Vec<PlanPage> {
                 page.source_key.clone(),
                 page.source_index,
                 page.rotation,
-                tab.page_box(page.source_index).unwrap_or_default(),
+                tab.page_box(&page.source_key, page.source_index)
+                    .unwrap_or_default(),
             )
         })
         .collect()

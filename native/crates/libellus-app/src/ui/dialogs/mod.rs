@@ -29,6 +29,7 @@ pub mod convert;
 pub mod crop;
 pub mod document_tools;
 pub mod import;
+pub mod insert_pages;
 pub mod open;
 pub mod overlay;
 pub mod preflight;
@@ -60,6 +61,10 @@ pub fn show(ctx: &egui::Context, state: &mut AppState) {
         Modal::Crop => (
             "Crop pages",
             "Stage a CropBox change. It is written when you save, not when you close this dialog.",
+        ),
+        Modal::InsertPages => (
+            "Insert pages",
+            "Append pages from another PDF to the plan. Nothing is written until you Save.",
         ),
         Modal::Annotate => (
             "Add markup",
@@ -136,6 +141,7 @@ pub fn show(ctx: &egui::Context, state: &mut AppState) {
                 Modal::Open => open::show(ui, state),
                 Modal::Save => save::show(ui, state),
                 Modal::Crop => crop::show(ui, state),
+                Modal::InsertPages => insert_pages::show(ui, state),
                 Modal::Annotate => annotate::show(ui, state),
                 Modal::Overlay => overlay::show(ui, state),
                 Modal::Tools => tools::show(ui, state),

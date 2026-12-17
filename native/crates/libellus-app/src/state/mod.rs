@@ -199,6 +199,21 @@ pub struct AppState {
     /// for, and a worker failure has no `ComparePrepared` to name the dialog —
     /// without this the failure would land only in the status bar behind it.
     compare_job: Option<libellus_core::JobId>,
+    /// An "insert pages from file" request whose `Opened` reply is still
+    /// expected. The render worker reads the second file for its page count and
+    /// page boxes; this records where its pages go and which tab receives them.
+    pending_insert: Option<PendingInsert>,
+}
+
+/// One queued insert. `pages` is `None` for every page of the source file;
+/// `after` is the plan index the inserted run starts at (the page count for
+/// "at the end").
+#[derive(Debug)]
+struct PendingInsert {
+    path: PathBuf,
+    pages: Option<Vec<u32>>,
+    after: usize,
+    tab: TabId,
 }
 
 impl AppState {
@@ -219,6 +234,7 @@ impl AppState {
             search_cancel: None,
             search_pending: 0,
             compare_job: None,
+            pending_insert: None,
         }
     }
 
@@ -2329,7 +2345,7 @@ impl AppState {
                     .get(index as usize)
                     .ok_or_else(|| format!("Page {} is no longer in this document.", index + 1))?;
                 let rect = if centre {
-                    let Some(page_box) = tab.page_box(entry.source_index) else {
+                    let Some(page_box) = tab.page_box(&entry.source_key, entry.source_index) else {
                         return Err(format!(
                             "Page {} has no geometry yet. Wait for the page to draw, or type a rectangle.",
                             index + 1
@@ -2849,11 +2865,16 @@ impl AppState {
                 ..
             } => {
                 self.pending_open = None;
+                self.pending_insert = None;
                 self.render = RenderStatus::Unavailable(RenderUnavailableReason::Other(message));
             }
             Event::OpenFailed { message, .. } => {
-                self.pending_open = None;
-                self.ui.notice = Some(message);
+                if self.pending_insert.take().is_some() {
+                    self.ui.insert_pages.notice = Some(message);
+                } else {
+                    self.pending_open = None;
+                    self.ui.notice = Some(message);
+                }
             }
             Event::TextExtracted {
                 key,
@@ -3036,6 +3057,18 @@ impl AppState {
         info: libellus_core::DocInfo,
     ) {
         self.render = RenderStatus::Available;
+        if self
+            .pending_insert
+            .as_ref()
+            .map(|pending| pending.path == path)
+            .unwrap_or(false)
+        {
+            let pending = self.pending_insert.take();
+            if let Some(pending) = pending {
+                self.on_insert_opened(pending, key, path, info);
+                return;
+            }
+        }
         if self.pending_open.as_deref() != Some(path.as_path()) {
             self.ui.notice = Some(
                 "A document finished opening after the open was replaced.".to_string(),
@@ -3087,13 +3120,160 @@ impl AppState {
         let tab_id = self.tabs.open(model);
         if let Some(tab) = self.tabs.get_mut(tab_id) {
             tab.set_origin(path.clone());
-            tab.set_page_boxes(info.boxes);
+            tab.set_page_boxes(&key, info.boxes);
             tab.set_source_info(info.info);
             tab.set_annotations(annotations, annotation_floor);
             tab.set_comments(comments);
         }
         self.clear_transient_ui();
         self.prefs.note_recent(&path, info.page_count, format::now_ms());
+    }
+
+    fn open_insert_pages(&mut self, focus: Option<egui::Id>) {
+        self.ui.insert_pages.notice = None;
+        self.ui.open_modal(Modal::InsertPages, focus);
+    }
+
+    /// Validates the insert-pages form and asks the render worker to read the
+    /// second file.
+    ///
+    /// Nothing is inserted here: the page count and the page boxes come from
+    /// the renderer, so a range that names a page the file does not have is
+    /// refused when its `Opened` reply arrives rather than guessed at now.
+    pub fn stage_insert_pages(&mut self) -> Result<(), String> {
+        let Some(tab) = self.tabs.active_tab() else {
+            return Err("Open a document first.".to_string());
+        };
+        let tab_id = tab.id();
+        let existing_pages = tab.model().page_count();
+
+        let path_text = self.ui.insert_pages.path.trim().to_string();
+        if path_text.is_empty() {
+            return Err("Type the full path to the PDF whose pages you want to insert.".to_string());
+        }
+        let path = PathBuf::from(&path_text);
+        if !path.exists() {
+            return Err(format!("No file exists at {}.", path.display()));
+        }
+        if !path.is_file() {
+            return Err(format!("{} is a folder, not a PDF.", path.display()));
+        }
+
+        let pages_text = self.ui.insert_pages.pages.trim().to_string();
+        let pages = if pages_text.is_empty() {
+            None
+        } else {
+            let ranges = parse_ranges(&pages_text, u32::MAX).map_err(|e| e.user_message())?;
+            Some(expand_ranges(&ranges))
+        };
+
+        let after_text = self.ui.insert_pages.after_page.trim().to_string();
+        let after = if after_text.is_empty() {
+            existing_pages
+        } else {
+            let page: u32 = after_text.parse().map_err(|_| {
+                "Insert after must be a whole page number, or empty to add at the end.".to_string()
+            })?;
+            if page == 0 || page as usize > existing_pages {
+                return Err(format!(
+                    "Insert after must be between 1 and {existing_pages}, or empty to add at the end."
+                ));
+            }
+            page as usize
+        };
+
+        self.pending_insert = Some(PendingInsert {
+            path: path.clone(),
+            pages,
+            after,
+            tab: tab_id,
+        });
+        self.ui.insert_pages.notice = None;
+        self.queue(Command::Open {
+            path,
+            password: None,
+        });
+        Ok(())
+    }
+
+    /// Applies an insert once the render worker has reported the second file.
+    fn on_insert_opened(
+        &mut self,
+        pending: PendingInsert,
+        key: SourceKey,
+        path: PathBuf,
+        info: libellus_core::DocInfo,
+    ) {
+        let opened = match self.sources.open(&path) {
+            Ok(opened) => opened,
+            Err(error) => {
+                self.ui.insert_pages.notice = Some(error.user_message());
+                return;
+            }
+        };
+        if opened.key != key {
+            self.ui.insert_pages.notice = Some(
+                "The file changed identity while it was being read. Try the insert again."
+                    .to_string(),
+            );
+            return;
+        }
+        let page_count = info.page_count;
+        let pages: Vec<u32> = match pending.pages {
+            Some(list) => list,
+            None => (0..page_count).collect(),
+        };
+        if pages.is_empty() {
+            self.ui.insert_pages.notice = Some("The file has no pages to insert.".to_string());
+            return;
+        }
+        if let Some(missing) = pages.iter().find(|&&index| index >= page_count) {
+            self.ui.insert_pages.notice = Some(format!(
+                "That file has {page_count} page(s); page {} does not exist.",
+                missing + 1
+            ));
+            return;
+        }
+        let Some(source) = self.sources.source_ref(&key, page_count, &info.pdf_version) else {
+            self.ui.insert_pages.notice =
+                Some("The file to insert could not be pinned for editing.".to_string());
+            return;
+        };
+        let entries: Vec<(SourceKey, u32)> = pages
+            .iter()
+            .map(|&index| (key.clone(), index))
+            .collect();
+        let Some(tab) = self.tabs.get_mut(pending.tab) else {
+            self.ui.insert_pages.notice = Some(
+                "The document to insert into was closed while the file was being read."
+                    .to_string(),
+            );
+            return;
+        };
+        match ops::insert_from(tab.model(), &[source], &entries, pending.after) {
+            Ok(model) => {
+                if let Err(error) = tab.session_mut().commit("insert pages", |_| Ok(model)) {
+                    self.ui.insert_pages.notice = Some(error.user_message());
+                    return;
+                }
+                tab.set_page_boxes(&key, info.boxes);
+                let name = path
+                    .file_name()
+                    .map(|name| name.to_string_lossy().to_string())
+                    .unwrap_or_else(|| path.display().to_string());
+                self.ui.insert_pages.notice = None;
+                self.ui.notice = Some(format!(
+                    "{} page{} inserted from {}. Save writes the new plan.",
+                    pages.len(),
+                    if pages.len() == 1 { "" } else { "s" },
+                    name
+                ));
+                if self.ui.modal == Some(Modal::InsertPages) {
+                    self.ui.close_modal();
+                }
+            }
+            Err(error) => self.ui.insert_pages.notice = Some(error.user_message()),
+        }
     }
 
     /// Drains every queued event. Returns how many were applied, which is what a
@@ -3337,6 +3517,7 @@ impl AppState {
                 });
             }
             CommandId::ExtractPages => return self.extract_selection(),
+            CommandId::InsertPages => self.open_insert_pages(focus),
             CommandId::MovePagesLeft | CommandId::MovePagesRight => {
                 let target = {
                     let Some(tab) = self.active_tab() else {
@@ -3416,6 +3597,17 @@ fn optional_field(text: &str) -> Option<String> {
     } else {
         Some(trimmed.to_string())
     }
+}
+
+/// Expands parsed 1-based ranges into 0-based page indices.
+fn expand_ranges(ranges: &[libellus_core::split::PageRange]) -> Vec<u32> {
+    let mut pages = Vec::new();
+    for range in ranges {
+        for page in range.first..=range.last {
+            pages.push(page - 1);
+        }
+    }
+    pages
 }
 
 /// A 1-based page number from a document-tools field.

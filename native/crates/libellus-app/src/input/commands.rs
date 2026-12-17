@@ -628,10 +628,7 @@ pub static COMMANDS: [CommandSpec; 52] = [
         category: Category::Pages,
         shortcut: None,
         rule: Rule::NeedsEditableDocument,
-        pending: Some(Pending {
-            reason: "Inserting pages arrives with Organize.",
-            task: "T-35",
-        }),
+        pending: None,
     },
     CommandSpec {
         id: CommandId::CropPages,
@@ -992,7 +989,7 @@ mod tests {
             has_page_selection: true,
             ..open_document()
         };
-        for id in [CommandId::Ocr, CommandId::InsertPages] {
+        for id in [CommandId::Ocr] {
             let availability = spec(id).availability(&context);
             assert!(!availability.is_enabled(), "{id:?} must not be enabled");
             assert!(
