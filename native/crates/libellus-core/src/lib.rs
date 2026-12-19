@@ -139,9 +139,10 @@ pub use image_redaction::{
 };
 pub use import::{
     add_attachments, blank_pdf, convert_office, extract_attachment, list_attachments,
-    Attachment, AttachmentInfo, BlankSpec, ConverterSpec, ImportOutcome, ImportRefusal,
-    OfficeFormat, OfficeImportReport, PageSize, CONVERTER_SETTING_KEY, IMPORT_LIMITATION,
-    OFFICE_FORMATS, PAGE_SIZES, PORTFOLIO_LIMITATION,
+    format_converter_sentence, Attachment, AttachmentInfo, BlankSpec, ConverterSpec,
+    ImportOutcome, ImportRefusal, OfficeFormat, OfficeImportReport, PageSize,
+    UnsupportedOfficeKind, CONVERTER_SETTING_KEY, IMPORT_LIMITATION, OFFICE_FORMATS,
+    PAGE_SIZES, PORTFOLIO_LIMITATION,
 };
 pub use job::{CancelToken, JobId, JobKind, JobPayload, Phase, Progress, SaveMode, Segment};
 pub use layout::{Block, LayoutLine, PageLayout};

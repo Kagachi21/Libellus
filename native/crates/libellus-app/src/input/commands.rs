@@ -78,6 +78,7 @@ pub enum CommandId {
     Tools,
     Ocr,
     ImportImage,
+    ImportOffice,
     ExportText,
     ExportImage,
     Palette,
@@ -88,7 +89,7 @@ pub enum CommandId {
 impl CommandId {
     /// Every id, so a test can prove the table is complete.
     #[allow(dead_code)]
-    pub const ALL: [CommandId; 52] = [
+    pub const ALL: [CommandId; 53] = [
         CommandId::Open,
         CommandId::Capture,
         CommandId::Scan,
@@ -136,6 +137,7 @@ impl CommandId {
         CommandId::Tools,
         CommandId::Ocr,
         CommandId::ImportImage,
+        CommandId::ImportOffice,
         CommandId::ExportText,
         CommandId::ExportImage,
         CommandId::Palette,
@@ -403,7 +405,7 @@ impl CommandSpec {
 /// A `static` rather than a `const` so `spec` can return a reference into it: a
 /// `const` array is a value, and borrowing one yields a reference into a temporary
 /// that dies at the end of the expression.
-pub static COMMANDS: [CommandSpec; 52] = [
+pub static COMMANDS: [CommandSpec; 53] = [
     CommandSpec {
         id: CommandId::Open,
         label: "Open file",
@@ -805,6 +807,17 @@ pub static COMMANDS: [CommandSpec; 52] = [
         pending: None,
     },
     CommandSpec {
+        id: CommandId::ImportOffice,
+        label: "Import Office file (DOCX, XLSX, PPTX)",
+        category: Category::File,
+        shortcut: None,
+        // An Office file becomes a new PDF without a document open first. A
+        // missing converter or an unsupported format is reported inside the
+        // dialog with its own sentence.
+        rule: Rule::Always,
+        pending: None,
+    },
+    CommandSpec {
         id: CommandId::ExportText,
         label: "Export",
         category: Category::Export,
@@ -891,7 +904,7 @@ mod tests {
 
     #[test]
     fn the_platform_inputs_are_available_without_a_document() {
-        for id in [CommandId::Capture, CommandId::Scan] {
+        for id in [CommandId::Capture, CommandId::Scan, CommandId::ImportOffice] {
             let availability = spec(id).availability(&CommandContext::default());
             assert!(availability.is_enabled(), "{id:?} should be enabled");
             assert!(availability.arrives_with().is_none());
@@ -967,6 +980,7 @@ mod tests {
             CommandId::Sanitise,
             CommandId::Tools,
             CommandId::ImportImage,
+            CommandId::ImportOffice,
             CommandId::ExportText,
             CommandId::ExportImage,
             CommandId::Palette,

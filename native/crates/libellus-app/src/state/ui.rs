@@ -487,6 +487,41 @@ impl ImportForm {
     }
 }
 
+/// Fields for the Office → PDF dialog (FR-109).
+///
+/// The converter is a binary the user names; the dialog keeps the typed path
+/// between openings, and a conversion that is queued saves it into the
+/// `import.converter` preference so the next run starts with it filled in.
+#[derive(Debug)]
+pub struct OfficeForm {
+    pub input: String,
+    /// The format the dialog was opened for, when it came from a
+    /// format-specific card such as "Word ke PDF". `None` accepts any of the
+    /// three supported formats.
+    pub expected: Option<libellus_core::OfficeFormat>,
+    pub converter: String,
+    pub output: String,
+    /// True once the user has edited the output field, so typing an input path
+    /// stops overwriting a destination they chose.
+    pub output_edited: bool,
+    pub keep_both: bool,
+    pub notice: Option<String>,
+}
+
+impl OfficeForm {
+    pub fn new() -> Self {
+        Self {
+            input: String::new(),
+            expected: None,
+            converter: String::new(),
+            output: String::new(),
+            output_edited: false,
+            keep_both: true,
+            notice: None,
+        }
+    }
+}
+
 /// Fields for the screen-capture dialog.
 ///
 /// Capture writes a scratch PNG through the core platform module; the output
@@ -892,6 +927,8 @@ pub enum Modal {
     Tools,
     /// A saved PNG becomes one PDF page through `images_to_pdf`.
     Import,
+    /// DOCX, XLSX or PPTX through a converter binary the user names (FR-109).
+    Office,
     /// One scanner page becomes a PNG and then one PDF page through `images_to_pdf`.
     Scan,
     /// Text, raster and Office exports through the one export job model.
@@ -1090,6 +1127,7 @@ pub struct UiState {
     pub new_doc: NewDocForm,
     pub password: PasswordForm,
     pub import: ImportForm,
+    pub office: OfficeForm,
     pub capture: CaptureForm,
     pub scan: ScanForm,
     pub export: ExportForm,
@@ -1161,6 +1199,7 @@ impl UiState {
             new_doc: NewDocForm::new(),
             password: PasswordForm::new(),
             import: ImportForm::new(),
+            office: OfficeForm::new(),
             capture: CaptureForm::new(),
             scan: ScanForm::new(),
             export: ExportForm::new(),

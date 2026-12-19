@@ -19,6 +19,7 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 
 use crate::export::job::ExportFile;
+use crate::import::office::OfficeFormat;
 use crate::pdf::atomic::CollisionPolicy;
 use crate::pdf::save::Materialisation;
 use crate::plan::DocumentModel;
@@ -350,6 +351,20 @@ pub enum JobKind {
         files: Arc<Vec<ExportFile>>,
         note: Option<String>,
     },
+    /// FR-109: convert one Office file with the converter binary the user named.
+    ///
+    /// The converter writes into `work_root`; the PDF it produced is verified
+    /// and placed at `output` through the same atomic write as every other
+    /// import. `format` is the format resolved from the input's extension, so
+    /// the worker never re-derives it from the path.
+    OfficeToPdf {
+        input: PathBuf,
+        format: OfficeFormat,
+        converter: PathBuf,
+        output: PathBuf,
+        policy: CollisionPolicy,
+        work_root: PathBuf,
+    },
     // Work that is designed but not yet expressible as a variant. Listed here so
     // a later batch extends this enum rather than inventing a second job type:
     //
@@ -370,6 +385,9 @@ impl JobKind {
             // The slow part already ran on the render thread; this job only
             // puts the encoded bytes on disk.
             JobKind::WriteExport { .. } => Phase::Writing,
+            // The converter is reading the Office file for most of the run and
+            // writing its PDF at the end; the first phase is the honest one.
+            JobKind::OfficeToPdf { .. } => Phase::Reading,
         }
     }
 
@@ -388,6 +406,8 @@ impl JobKind {
             JobKind::Open { .. } => 0,
             JobKind::ImagesToPdf { .. } => 1,
             JobKind::WriteExport { files, .. } => files.len() as u32,
+            // The page count is only known after the converter finishes.
+            JobKind::OfficeToPdf { .. } => 0,
         }
     }
 }

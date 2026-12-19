@@ -35,6 +35,8 @@ enum Act {
     DocTools(DocumentToolsSection),
     Protect,
     NewDoc,
+    /// Office → PDF, optionally for one preselected format.
+    Office(Option<libellus_core::OfficeFormat>),
     Open(std::path::PathBuf),
     ToggleTheme,
     AskAi,
@@ -469,6 +471,10 @@ fn topbar(ctx: &egui::Context, state: &mut AppState, dark: bool) {
                             act = Some(Act::Run(CommandId::Scan));
                             ui.close_menu();
                         }
+                        if ui.button("📝  Office → PDF").clicked() {
+                            act = Some(Act::Office(None));
+                            ui.close_menu();
+                        }
                         if ui.button("🖥️  Tangkap layar").clicked() {
                             act = Some(Act::Run(CommandId::Capture));
                             ui.close_menu();
@@ -558,6 +564,7 @@ fn apply(state: &mut AppState, act: Act) {
             }
         }
         Act::NewDoc => state.open_new_doc(None),
+        Act::Office(format) => state.open_office(None, format),
         Act::Protect => {
             if state.tabs.is_empty() {
                 state.ui.studio.toast = Some("Buka dokumen terlebih dahulu.".to_string());
@@ -1060,6 +1067,9 @@ fn tool_categories() -> Vec<ToolCategory> {
                 ToolCard { icon: "📽️", title: "PDF → PowerPoint", desc: "Slide yang rapi", act: || Act::Export(ExportFormat::Pptx) },
                 ToolCard { icon: "🖼️", title: "PDF → Gambar", desc: "PNG/JPG per halaman", act: || Act::Export(ExportFormat::Png) },
                 ToolCard { icon: "🔤", title: "PDF → Teks", desc: "TXT, Markdown, HTML", act: || Act::Run(CommandId::ExportText) },
+                ToolCard { icon: "📝→📄", title: "Word ke PDF", desc: "DOCX lewat konverter pilihan Anda", act: || Act::Office(Some(libellus_core::OfficeFormat::Docx)) },
+                ToolCard { icon: "📊→📄", title: "Excel ke PDF", desc: "XLSX lewat konverter pilihan Anda", act: || Act::Office(Some(libellus_core::OfficeFormat::Xlsx)) },
+                ToolCard { icon: "📽️→📄", title: "PPT ke PDF", desc: "PPTX lewat konverter pilihan Anda", act: || Act::Office(Some(libellus_core::OfficeFormat::Pptx)) },
             ],
         },
         ToolCategory {
@@ -1292,12 +1302,15 @@ fn convert_view(ui: &mut egui::Ui, state: &mut AppState, dark: bool) {
         "🔄 Konversi Dua Arah",
         "Ubah format dengan tata letak terjaga",
     );
-    let cards: [(&str, Color32, &str, &str); 8] = [
+    let cards: [(&str, Color32, &str, &str); 11] = [
         ("📄→📝", Color32::from_rgb(0xE3, 0xF2, 0xFD), "PDF ke Word", "DOCX yang bisa diedit"),
         ("📄→📊", Color32::from_rgb(0xE8, 0xF5, 0xE9), "PDF ke Excel", "Tabel terstruktur"),
         ("📄→📽️", Color32::from_rgb(0xFF, 0xF3, 0xE0), "PDF ke PowerPoint", "Slide yang rapi"),
         ("📄→🖼️", Color32::from_rgb(0xF3, 0xE5, 0xF5), "PDF ke PNG/JPG", "Per halaman"),
         ("🔤", Color32::from_rgb(0xE8, 0xEA, 0xF6), "PDF ke Teks", "TXT, Markdown, HTML"),
+        ("📝→📄", Color32::from_rgb(0xE0, 0xF7, 0xFA), "Word ke PDF", "DOCX lewat konverter pilihan Anda"),
+        ("📊→📄", Color32::from_rgb(0xFF, 0xF8, 0xE1), "Excel ke PDF", "XLSX lewat konverter pilihan Anda"),
+        ("📽️→📄", Color32::from_rgb(0xFF, 0xEB, 0xEE), "PPT ke PDF", "PPTX lewat konverter pilihan Anda"),
         ("🖼️→📄", Color32::from_rgb(0xE0, 0xF7, 0xFA), "Gambar ke PDF", "Multi-foto jadi satu"),
         ("📷→📄", Color32::from_rgb(0xFF, 0xF8, 0xE1), "Scan ke PDF", "Satu halaman per scan"),
         ("📑", Color32::from_rgb(0xFF, 0xEB, 0xEE), "Gabung ke PDF", "Beberapa file jadi satu"),
@@ -1308,6 +1321,9 @@ fn convert_view(ui: &mut egui::Ui, state: &mut AppState, dark: bool) {
         Act::Export(ExportFormat::Pptx),
         Act::Export(ExportFormat::Png),
         Act::Run(CommandId::ExportText),
+        Act::Office(Some(libellus_core::OfficeFormat::Docx)),
+        Act::Office(Some(libellus_core::OfficeFormat::Xlsx)),
+        Act::Office(Some(libellus_core::OfficeFormat::Pptx)),
         Act::Run(CommandId::ImportImage),
         Act::Run(CommandId::Scan),
         Act::Run(CommandId::Merge),

@@ -724,6 +724,101 @@ impl AppState {
         self.ui.open_modal(Modal::Import, focus);
     }
 
+    /// Prepares the Office → PDF dialog (FR-109).
+    ///
+    /// The converter path comes from `import.converter` when the form has none,
+    /// and the output name follows the input until the user edits it.
+    pub fn open_office(
+        &mut self,
+        focus: Option<egui::Id>,
+        expected: Option<libellus_core::OfficeFormat>,
+    ) {
+        self.ui.office.expected = expected;
+        if self.ui.office.converter.trim().is_empty() {
+            if let Some(path) = &self.prefs.import_converter {
+                self.ui.office.converter = path.to_string_lossy().into_owned();
+            }
+        }
+        if self.ui.office.output.trim().is_empty() || !self.ui.office.output_edited {
+            self.ui.office.output = Self::suggest_office_output(&self.ui.office.input);
+        }
+        self.ui.office.notice = None;
+        self.ui.open_modal(Modal::Office, focus);
+    }
+
+    /// The PDF path offered beside an Office input path: the same folder and
+    /// stem with a `.pdf` extension. An empty input suggests nothing.
+    pub fn suggest_office_output(input: &str) -> String {
+        let trimmed = input.trim();
+        if trimmed.is_empty() {
+            return String::new();
+        }
+        Path::new(trimmed)
+            .with_extension("pdf")
+            .to_string_lossy()
+            .into_owned()
+    }
+
+    /// Queues one Office file through the user's converter (FR-109).
+    ///
+    /// Every refusal happens here, before a job exists: an unsupported or
+    /// non-Office extension, a missing converter binary and a bad output path
+    /// all come back as sentences for the dialog, and none of them leaves an
+    /// empty job slot behind. The converter that passed validation is saved to
+    /// `import.converter` so the next run starts with it.
+    pub fn queue_office_import(&mut self) -> Result<(), String> {
+        if self.job.is_some() {
+            return Err("A job is already running. Wait for it to finish.".to_string());
+        }
+        let input = PathBuf::from(self.ui.office.input.trim());
+        if input.as_os_str().is_empty() {
+            return Err("Type the path to a DOCX, XLSX or PPTX file.".to_string());
+        }
+        if !input.is_file() {
+            return Err(format!(
+                "{} is not a file that can be imported.",
+                input.display()
+            ));
+        }
+        let format = libellus_core::OfficeFormat::from_path(&input)
+            .map_err(|refusal| refusal.message())?;
+        if let Some(expected) = self.ui.office.expected {
+            if expected != format {
+                return Err(format!(
+                    "{} is a {}. This route converts a {}; use the Office -> PDF dialog for the other format.",
+                    input.display(),
+                    format.label(),
+                    expected.label()
+                ));
+            }
+        }
+        let converter_text = self.ui.office.converter.trim().to_string();
+        let converter = libellus_core::ConverterSpec::new(Path::new(&converter_text))
+            .map_err(|error| format!("{}: {}", format.label(), error.message))?;
+        let output = PathBuf::from(self.ui.office.output.trim());
+        Self::validate_output_path(&output, "output")?;
+        let policy = if self.ui.office.keep_both {
+            CollisionPolicy::KeepBoth
+        } else {
+            CollisionPolicy::Replace
+        };
+        let converter_program = converter.program().to_path_buf();
+        self.prefs.import_converter = Some(converter_program.clone());
+        self.queue_tool_job(
+            None,
+            JobKind::OfficeToPdf {
+                input,
+                format,
+                converter: converter_program,
+                output,
+                policy,
+                work_root: format::source_cache_dir().join("office-import"),
+            },
+        )?;
+        self.ui.office.notice = None;
+        Ok(())
+    }
+
     /// Queues one saved image through `images_to_pdf`.
     ///
     /// The dialog decodes nothing: reading PNG bytes, choosing the codec and
@@ -3771,6 +3866,7 @@ impl AppState {
             CommandId::Metadata => self.open_tools(ToolKind::Metadata, focus),
             CommandId::Sanitise => self.open_tools(ToolKind::Sanitise, focus),
             CommandId::ImportImage => self.open_import(focus),
+            CommandId::ImportOffice => self.open_office(focus, None),
             CommandId::Capture => self.open_capture(focus),
             CommandId::Scan => self.open_scan(focus),
             CommandId::ExportText => {
@@ -5443,6 +5539,132 @@ mod tests {
         let refused = state.stage_signature().expect_err("unknown thumbprint");
         assert!(refused.contains("could not be used"), "{refused}");
         assert!(state.pending_edits.signatures.is_empty());
+    }
+
+    fn office_temp_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "libellus-app-office-{name}-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("temp dir");
+        dir
+    }
+
+    #[test]
+    fn an_office_import_refuses_an_unsupported_format_with_its_own_sentence() {
+        let dir = office_temp_dir("legacy");
+        let input = dir.join("report.doc");
+        fs::write(&input, b"legacy").expect("temp input");
+        let mut state = AppState::new(Settings::default());
+        state.ui.office.input = input.to_string_lossy().into_owned();
+        state.ui.office.output = dir.join("report.pdf").to_string_lossy().into_owned();
+
+        let refused = state.queue_office_import().expect_err("refused");
+        assert!(refused.contains("Word 97-2003 document"), "{refused}");
+        assert!(refused.contains("save it as .docx"), "{refused}");
+        assert!(state.job.is_none());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_office_import_without_a_converter_names_the_format_and_the_setting() {
+        let dir = office_temp_dir("converter");
+        let input = dir.join("report.docx");
+        fs::write(&input, b"docx").expect("temp input");
+        let mut state = AppState::new(Settings::default());
+        state.ui.office.input = input.to_string_lossy().into_owned();
+        state.ui.office.output = dir.join("report.pdf").to_string_lossy().into_owned();
+
+        let refused = state.queue_office_import().expect_err("no converter");
+        assert!(refused.starts_with("Word document (.docx):"), "{refused}");
+        assert!(refused.contains("import.converter"), "{refused}");
+        assert!(state.job.is_none());
+
+        state.ui.office.converter = dir.join("missing.exe").to_string_lossy().into_owned();
+        let refused = state.queue_office_import().expect_err("missing converter");
+        assert!(refused.starts_with("Word document (.docx):"), "{refused}");
+        assert!(refused.contains("was not found"), "{refused}");
+        assert!(state.job.is_none());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_valid_office_import_queues_the_converter_job_and_remembers_it() {
+        let dir = office_temp_dir("queue");
+        let input = dir.join("sheet.xlsx");
+        fs::write(&input, b"xlsx").expect("temp input");
+        let converter = dir.join("converter.exe");
+        fs::write(&converter, b"binary").expect("temp converter");
+        let output = dir.join("sheet.pdf");
+        let mut state = AppState::new(Settings::default());
+        state.ui.office.input = input.to_string_lossy().into_owned();
+        state.ui.office.converter = converter.to_string_lossy().into_owned();
+        state.ui.office.output = output.to_string_lossy().into_owned();
+
+        state.queue_office_import().expect("queued");
+        assert_eq!(
+            state.prefs.import_converter.as_deref(),
+            Some(converter.as_path())
+        );
+        let job = state.job.as_ref().expect("a job").id;
+        let commands = state.take_commands();
+        match commands.as_slice() {
+            [Command::Run {
+                id,
+                job:
+                    JobKind::OfficeToPdf {
+                        input: queued_input,
+                        format,
+                        converter: queued_converter,
+                        output: queued_output,
+                        policy,
+                        ..
+                    },
+                ..
+            }] => {
+                assert_eq!(*id, job);
+                assert_eq!(queued_input, &input);
+                assert_eq!(*format, libellus_core::OfficeFormat::Xlsx);
+                assert_eq!(queued_converter, &converter);
+                assert_eq!(queued_output, &output);
+                assert_eq!(*policy, CollisionPolicy::KeepBoth);
+            }
+            other => panic!("expected one OfficeToPdf command, got {other:?}"),
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_format_specific_route_refuses_another_supported_format() {
+        let dir = office_temp_dir("route");
+        let input = dir.join("sheet.xlsx");
+        fs::write(&input, b"xlsx").expect("temp input");
+        let mut state = AppState::new(Settings::default());
+        state.open_office(None, Some(libellus_core::OfficeFormat::Docx));
+        assert_eq!(state.ui.modal, Some(Modal::Office));
+        state.ui.office.input = input.to_string_lossy().into_owned();
+        let refused = state.queue_office_import().expect_err("wrong route");
+        assert!(refused.contains("Excel workbook (.xlsx)"), "{refused}");
+        assert!(refused.contains("Word document (.docx)"), "{refused}");
+        assert!(state.job.is_none());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_office_output_suggestion_follows_the_input_until_edited() {
+        assert_eq!(
+            AppState::suggest_office_output("C:////Docs////report.docx"),
+            "C:////Docs////report.pdf"
+        );
+        assert_eq!(AppState::suggest_office_output("  "), "");
+
+        let mut state = AppState::new(Settings::default());
+        state.prefs.import_converter = Some(PathBuf::from("C:////Tools////office2pdf.exe"));
+        state.ui.office.input = "C:////Docs////report.docx".to_string();
+        state.open_office(None, None);
+        assert_eq!(state.ui.office.output, "C:////Docs////report.pdf");
+        assert_eq!(state.ui.office.converter, "C:////Tools////office2pdf.exe");
     }
 
     #[test]

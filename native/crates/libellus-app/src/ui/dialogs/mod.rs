@@ -31,6 +31,7 @@ pub mod document_tools;
 pub mod import;
 pub mod insert_pages;
 pub mod new_doc;
+pub mod office;
 pub mod open;
 pub mod password;
 pub mod overlay;
@@ -96,6 +97,10 @@ pub fn show(ctx: &egui::Context, state: &mut AppState) {
         Modal::Import => (
             "Import image",
             "A saved PNG or a clipboard image becomes one PDF page through the same pixel entry point as scanner pages.",
+        ),
+        Modal::Office => (
+            "Office to PDF",
+            "DOCX, XLSX and PPTX through a converter binary you name. No converter is bundled and nothing is downloaded.",
         ),
         Modal::Scan => (
             "Scan a page",
@@ -164,6 +169,7 @@ pub fn show(ctx: &egui::Context, state: &mut AppState) {
                 Modal::Overlay => overlay::show(ui, state),
                 Modal::Tools => tools::show(ui, state),
                 Modal::Import => import::show(ui, state),
+                Modal::Office => office::show(ui, state),
                 Modal::Scan => scan::show(ui, state),
                 Modal::Export => convert::show(ui, state),
                 Modal::Print => print::show(ui, state),

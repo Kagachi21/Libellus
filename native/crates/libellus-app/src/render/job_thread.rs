@@ -130,6 +130,16 @@ fn execute(
         JobKind::WriteExport { files, note } => {
             write_export(job_id, files, note.as_deref(), cancel, events)
         }
+        JobKind::OfficeToPdf {
+            input,
+            format,
+            converter,
+            output,
+            policy,
+            work_root,
+        } => office_to_pdf_job(
+            job_id, input, *format, converter, output, *policy, work_root, cancel, events,
+        ),
         // The other job kinds have no surface that constructs them. `SaveWith`
         // carries compression and sanitising, so they do not need their own
         // write path here.
@@ -316,6 +326,65 @@ fn images_to_pdf_job(
     let result = libellus_core::images_to_pdf(&[raster], dpi, output, policy, cache_root);
     progress(Progress::new(job_id, Phase::Writing, 1, 1));
     finish(job_id, result, 1)
+}
+
+/// FR-109: run the user's converter binary on one Office file.
+///
+/// The core owns every rule here: the converter path is validated before it is
+/// spawned, the binary is started with an argument vector and no shell, and
+/// the PDF it writes is verified and placed at the destination atomically. The
+/// report carries the converter's exit code and stderr into the completion
+/// message rather than swallowing them.
+#[allow(clippy::too_many_arguments)]
+fn office_to_pdf_job(
+    job_id: JobId,
+    input: &std::path::Path,
+    format: libellus_core::OfficeFormat,
+    converter: &std::path::Path,
+    output: &std::path::Path,
+    policy: CollisionPolicy,
+    work_root: &std::path::Path,
+    cancel: &CancelToken,
+    events: &EventSink,
+) -> Event {
+    if cancel.should_stop() {
+        return cancelled(job_id, "The Office import was cancelled before it started.");
+    }
+    let spec = match libellus_core::ConverterSpec::new(converter) {
+        Ok(spec) => spec,
+        Err(error) => return failed(job_id, &error),
+    };
+    let _ = events.send(Event::Progress {
+        progress: Progress::new(job_id, Phase::Reading, 0, 1),
+    });
+    let outcome = match libellus_core::convert_office(input, format, &spec, output, policy, work_root)
+    {
+        Ok(outcome) => outcome,
+        Err(error) => return failed(job_id, &error),
+    };
+    let _ = events.send(Event::Progress {
+        progress: Progress::new(job_id, Phase::Writing, 1, 1),
+    });
+    let report = &outcome.report;
+    let mut message = format!(
+        "Converted {} with {}: {} page{}, {} bytes written to {}.",
+        input.display(),
+        report.converter,
+        report.pages,
+        if report.pages == 1 { "" } else { "s" },
+        report.bytes,
+        outcome.written.path.display()
+    );
+    if !report.stderr.is_empty() {
+        message.push_str(&format!(" Converter stderr: {}", report.stderr));
+    }
+    Event::JobDone {
+        job: job_id,
+        ok: true,
+        code: None,
+        message: Some(message),
+        payload: Some(payload(&outcome.written, report.pages)),
+    }
 }
 
 fn write_export(

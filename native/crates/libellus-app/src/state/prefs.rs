@@ -143,6 +143,11 @@ pub struct Settings {
     pub inspector_visible: bool,
     #[serde(default)]
     pub ocr_model_dir: Option<PathBuf>,
+    /// The Office converter binary (FR-109), stored under the key the core's
+    /// refusal message names: `import.converter`. Only a path is kept; the
+    /// binary is never bundled, downloaded or run without a conversion.
+    #[serde(rename = "import.converter", default)]
+    pub import_converter: Option<PathBuf>,
     #[serde(default)]
     pub cloud_connectors: Vec<CloudConnectorSetting>,
     #[serde(default)]
@@ -165,6 +170,7 @@ impl Default for Settings {
             rail_visible: true,
             inspector_visible: true,
             ocr_model_dir: None,
+            import_converter: None,
             cloud_connectors: Vec::new(),
             recents: Vec::new(),
         }
