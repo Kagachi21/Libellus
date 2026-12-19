@@ -54,6 +54,8 @@ fn write_run(args: &FormArgs) -> CommandResult {
             options: add.options.clone(),
             font_size: add.font_size,
             submit_url: add.submit_url.clone(),
+            required: false,
+            max_length: None,
         }],
         None => Vec::new(),
     };
@@ -203,6 +205,8 @@ fn detect_run(args: &FormArgs) -> CommandResult {
             options: Vec::new(),
             font_size: 0.0,
             submit_url: None,
+            required: false,
+            max_length: None,
         });
     }
     let materialisation = Materialisation {

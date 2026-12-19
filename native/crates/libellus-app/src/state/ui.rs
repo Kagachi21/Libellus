@@ -913,6 +913,15 @@ pub struct DocumentToolsForm {
     pub field_options: String,
     /// Push button only: the http/https URL its `/SubmitForm` action targets.
     pub field_submit_url: String,
+    /// New field: refuse the Save while this field has no value.
+    pub field_required: bool,
+    /// New text field: maximum character count, empty for no limit.
+    pub field_max_length: String,
+    /// FR-104 calculation notation `target=expression` to stage next.
+    pub calc_notation: String,
+    /// Fields read from the pinned source by the last Fields inventory read;
+    /// a calculation is checked against these plus the staged fields.
+    pub fields: Vec<libellus_core::FieldInfo>,
     /// FR-103 candidates from the last detection run, in core's order.
     pub detect_candidates: Vec<libellus_core::FieldCandidate>,
     /// Ids of candidates chosen to become fields.
@@ -986,6 +995,10 @@ impl DocumentToolsForm {
             field_rect: ["10".to_string(), "10".to_string(), "120".to_string(), "30".to_string()],
             field_options: String::new(),
             field_submit_url: String::new(),
+            field_required: false,
+            field_max_length: String::new(),
+            calc_notation: String::new(),
+            fields: Vec::new(),
             detect_candidates: Vec::new(),
             detect_selected: std::collections::BTreeSet::new(),
             detect_loading: false,

@@ -181,6 +181,16 @@ fn fields(ui: &mut egui::Ui, state: &mut AppState) {
         });
     text_field(ui, "New field page", "tools-field-page", &mut state.ui.document_tools.field_page);
     rect_fields(ui, "New field rect", "tools-field-rect", &mut state.ui.document_tools.field_rect);
+    ui.checkbox(
+        &mut state.ui.document_tools.field_required,
+        "Required: refuse the Save while this field has no value",
+    );
+    text_field(
+        ui,
+        "Max length (text fields only, optional)",
+        "tools-field-maxlen",
+        &mut state.ui.document_tools.field_max_length,
+    );
     text_field(
         ui,
         "Dropdown options, comma separated",
@@ -192,6 +202,46 @@ fn fields(ui: &mut egui::Ui, state: &mut AppState) {
         "Submit URL (pushbutton)",
         "tools-field-url",
         &mut state.ui.document_tools.field_submit_url,
+    );
+
+    ui.add_space(theme::SPACE_3);
+    ui.separator();
+    ui.label(egui::RichText::new("Calculations").strong());
+    ui.label(format!(
+        "Write target=expression using field names, numbers and {} — for example total=A+B or fee=ROUND(A*0.11, 2). The value is computed by Libellus when the file is saved.",
+        libellus_core::form::CALC_FUNCTIONS.join(", ")
+    ));
+    text_field(ui, "Calculation", "tools-calc-notation", &mut state.ui.document_tools.calc_notation);
+    ui.horizontal(|ui| {
+        if ui.button("Stage calculation").clicked() {
+            if let Err(reason) = state.stage_calculation() {
+                state.ui.document_tools.notice = Some(reason);
+            }
+        }
+        let staged = state.staged_calculation_count();
+        if staged > 0 {
+            ui.label(
+                egui::RichText::new(format!("{staged} staged for Save")).size(theme::TYPE_SMALL),
+            );
+            if ui.button("Clear staged calculations").clicked() {
+                state.clear_staged_calculations();
+                state.ui.document_tools.notice =
+                    Some("Staged calculations were cleared.".to_string());
+            }
+        }
+    });
+    let notations: Vec<String> = state
+        .staged_calculations()
+        .iter()
+        .map(|calc| calc.notation.clone())
+        .collect();
+    for notation in notations {
+        ui.label(
+            egui::RichText::new(format!("· {notation}")).size(theme::TYPE_SMALL).monospace(),
+        );
+    }
+    ui.label(
+        egui::RichText::new(libellus_core::CALC_LIMITATION).size(theme::TYPE_SMALL),
     );
 
     ui.add_space(theme::SPACE_3);

@@ -151,6 +151,8 @@ pub struct PendingDocumentEdits {
     pub links: Vec<libellus_core::LinkSpec>,
     pub field_adds: Vec<libellus_core::form::FieldSpec>,
     pub field_fills: Vec<libellus_core::form::FieldFill>,
+    /// FR-104 calculations staged from the Fields section.
+    pub calcs: Vec<libellus_core::form::CalcSpec>,
     pub redactions: Vec<libellus_core::RedactionSpec>,
     pub image_redactions: Vec<libellus_core::ImageRedactionSpec>,
     pub signatures: Vec<libellus_core::SignatureSpec>,
@@ -1738,6 +1740,7 @@ impl AppState {
     /// renderer: every check reads the page tree and dictionaries through core.
     pub fn refresh_document_tools(&mut self) -> Result<(), String> {
         let section = self.ui.document_tools.section;
+        self.ui.document_tools.fields.clear();
         let Some(tab) = self.active_tab() else {
             self.ui.document_tools.inventory = "Open a document first.".to_string();
             return Err("Open a document first.".to_string());
@@ -1754,6 +1757,7 @@ impl AppState {
         let ctx = PdfCtx::from_bytes(&bytes, None).map_err(|error| error.user_message())?;
 
         let mut lines = vec![format!("Source: {}", source.path.display())];
+        let mut read_fields: Vec<libellus_core::FieldInfo> = Vec::new();
         if mixed {
             lines.push(
                 "This document mixes sources. This inventory names the first source only; staged edits use output page numbers."
@@ -1791,12 +1795,13 @@ impl AppState {
                 if fields.is_empty() {
                     lines.push("No form fields were found.".to_string());
                 }
-                for field in fields {
+                for field in &fields {
                     lines.push(format!(
                         "page {}  {}  {}  value: {}",
                         field.page, field.name, field.kind, field.value
                     ));
                 }
+                read_fields = fields;
                 lines.push(libellus_core::FORM_LIMITATION.to_string());
             }
             DocumentToolsSection::Redact => {
@@ -1808,6 +1813,7 @@ impl AppState {
             }
         }
         self.ui.document_tools.inventory = lines.join("\n");
+        self.ui.document_tools.fields = read_fields;
         Ok(())
     }
 
@@ -1921,6 +1927,25 @@ impl AppState {
         })?;
         let page = tools_page("Page", &form.field_page)?;
         let rect = tools_rect(&form.field_rect)?;
+        let required = form.field_required;
+        let max_length = match form.field_max_length.trim() {
+            "" => None,
+            text => {
+                let value = text.parse::<u32>().map_err(|_| {
+                    "Maximum length must be a whole number of characters.".to_string()
+                })?;
+                if value == 0 {
+                    return Err("Maximum length must be at least 1 character.".to_string());
+                }
+                Some(value)
+            }
+        };
+        if max_length.is_some() && kind != libellus_core::FieldKind::Text {
+            return Err("A maximum length applies only to text fields.".to_string());
+        }
+        if required && kind == libellus_core::FieldKind::PushButton {
+            return Err("A push button submits the form; it cannot be required.".to_string());
+        }
         let options = form
             .field_options
             .split(',')
@@ -1963,6 +1988,8 @@ impl AppState {
                 // a hidden field here would be a second, stale copy of that rule.
                 font_size: 0.0,
                 submit_url,
+                required,
+                max_length,
             });
         self.ui.document_tools.notice = Some("Field staged for the next Save.".to_string());
         Ok(())
@@ -1983,6 +2010,96 @@ impl AppState {
             });
         self.ui.document_tools.notice = Some("Field value staged for the next Save.".to_string());
         Ok(())
+    }
+
+    /// Stages one FR-104 calculation for the next Save.
+    ///
+    /// The notation is parsed and evaluated now against the fields the last
+    /// inventory read and the fields staged for this Save, so a typo, an
+    /// unknown field or a division by zero is a sentence in the dialog instead
+    /// of a refused write. Core evaluates the notation again at Save and writes
+    /// the value plus a generated `/AA /C` action.
+    pub fn stage_calculation(&mut self) -> Result<(), String> {
+        if self.ui.document_tools.fields.is_empty() {
+            let _ = self.refresh_document_tools();
+        }
+        let notation = self.ui.document_tools.calc_notation.trim().to_string();
+        if notation.is_empty() {
+            return Err("Type a calculation as target=expression, such as total=A+B.".to_string());
+        }
+        let (target, expr) = libellus_core::form::parse_assignment(&notation)
+            .map_err(|error| error.user_message())?;
+        let values = self.known_field_values();
+        if !values.contains_key(&target) {
+            return Err(format!(
+                "The calculation writes `{target}`, which is neither a field in this file nor a field staged for this Save."
+            ));
+        }
+        let computed = libellus_core::form::calc::evaluate(&expr, &values)
+            .map_err(|error| error.user_message())?;
+        self.pending_edits
+            .calcs
+            .push(libellus_core::form::CalcSpec { notation });
+        self.ui.document_tools.notice = Some(format!(
+            "Calculation staged for the next Save: `{target}` is {} now. Nothing is calculated until then.",
+            libellus_core::form::format_calc_value(computed)
+        ));
+        Ok(())
+    }
+
+    /// Field values a calculation is checked against: the fields read from the
+    /// source, then staged field additions, then staged fills.
+    fn known_field_values(&self) -> BTreeMap<String, String> {
+        let mut values: BTreeMap<String, String> = self
+            .ui
+            .document_tools
+            .fields
+            .iter()
+            .map(|field| (field.name.clone(), field.value.clone()))
+            .collect();
+        for spec in &self.pending_edits.field_adds {
+            let initial = match spec.kind {
+                libellus_core::FieldKind::Text => spec.value.clone().unwrap_or_default(),
+                libellus_core::FieldKind::Dropdown => spec
+                    .value
+                    .clone()
+                    .or_else(|| spec.options.first().cloned())
+                    .unwrap_or_default(),
+                libellus_core::FieldKind::Checkbox => {
+                    match libellus_core::form::parse_checkbox_value(
+                        &spec.name,
+                        spec.value.as_deref().unwrap_or(""),
+                    ) {
+                        Ok(true) => "Yes".to_string(),
+                        Ok(false) => "Off".to_string(),
+                        Err(_) => spec.value.clone().unwrap_or_default(),
+                    }
+                }
+                libellus_core::FieldKind::Radio | libellus_core::FieldKind::PushButton => {
+                    String::new()
+                }
+            };
+            values.insert(spec.name.clone(), initial);
+        }
+        for fill in &self.pending_edits.field_fills {
+            values.insert(fill.name.clone(), fill.value.clone());
+        }
+        values
+    }
+
+    /// How many calculations are waiting for the next Save.
+    pub fn staged_calculation_count(&self) -> usize {
+        self.pending_edits.calcs.len()
+    }
+
+    /// The staged calculations in the order they will run.
+    pub fn staged_calculations(&self) -> &[libellus_core::form::CalcSpec] {
+        &self.pending_edits.calcs
+    }
+
+    /// Drops every staged calculation without touching the document.
+    pub fn clear_staged_calculations(&mut self) {
+        self.pending_edits.calcs.clear();
     }
 
     /// Runs FR-103 form-area detection over the document's output pages.
@@ -2163,6 +2280,8 @@ impl AppState {
                 // Zero lets core derive the size from the rectangle.
                 font_size: 0.0,
                 submit_url: None,
+                required: false,
+                max_length: None,
             });
         }
         let count = specs.len();
@@ -2304,6 +2423,7 @@ impl AppState {
             + edits.links.len()
             + edits.field_adds.len()
             + edits.field_fills.len()
+            + edits.calcs.len()
             + edits.redactions.len()
             + edits.image_redactions.len()
             + edits.signatures.len()
@@ -4002,6 +4122,7 @@ impl AppState {
             links: edits.links.clone(),
             form_adds: edits.field_adds.clone(),
             form_fills: edits.field_fills.clone(),
+            form_calcs: edits.calcs.clone(),
             redactions: edits.redactions.clone(),
             image_redactions: edits.image_redactions.clone(),
             certificate_signatures: edits.signatures.clone(),
@@ -7507,5 +7628,119 @@ mod tests {
             .as_deref()
             .is_some_and(|text| text.contains("Open a document first")));
         assert!(empty.ui.document_tools.detect_candidates.is_empty());
+    }
+
+    #[test]
+    fn a_staged_calculation_is_checked_against_known_fields_and_reaches_the_materialisation() {
+        let mut state = state_with_a_document();
+        for (name, value) in [("A", "10"), ("B", "5"), ("total", "0")] {
+            state.ui.document_tools.field_name = name.to_string();
+            state.ui.document_tools.field_value = value.to_string();
+            state.ui.document_tools.field_kind = "text".to_string();
+            state.stage_field_add().expect("field");
+        }
+
+        state.ui.document_tools.calc_notation = "  ".to_string();
+        assert!(state.stage_calculation().is_err());
+        state.ui.document_tools.calc_notation = "total=A+".to_string();
+        assert!(state.stage_calculation().is_err());
+        state.ui.document_tools.calc_notation = "total=A+Z".to_string();
+        let unknown = state.stage_calculation().expect_err("unknown field");
+        assert!(unknown.contains("Z"), "{unknown}");
+        state.ui.document_tools.calc_notation = "missing=A+B".to_string();
+        let missing = state.stage_calculation().expect_err("unknown target");
+        assert!(missing.contains("missing"), "{missing}");
+        state.ui.document_tools.calc_notation = "total=A/0".to_string();
+        assert!(state.stage_calculation().is_err());
+        state.ui.document_tools.calc_notation = "total=EVAL(A)".to_string();
+        assert!(state.stage_calculation().is_err());
+        assert_eq!(state.staged_calculation_count(), 0, "refusals staged nothing");
+
+        state.ui.document_tools.calc_notation = "total=A+B".to_string();
+        state.stage_calculation().expect("stage");
+        assert_eq!(state.staged_calculation_count(), 1);
+        assert_eq!(state.pending_edits.calcs[0].notation, "total=A+B");
+        let notice = state.ui.document_tools.notice.clone().unwrap_or_default();
+        assert!(notice.contains("15"), "{notice}");
+
+        // A staged fill changes the preview; the earlier notation is kept.
+        state.ui.document_tools.field_name = "A".to_string();
+        state.ui.document_tools.field_value = "20".to_string();
+        state.stage_field_fill().expect("fill");
+        state.ui.document_tools.calc_notation = "total=ROUND(A*0.11, 2)".to_string();
+        state.stage_calculation().expect("second");
+        let notice = state.ui.document_tools.notice.clone().unwrap_or_default();
+        assert!(notice.contains("2.2"), "{notice}");
+        assert_eq!(state.staged_calculation_count(), 2);
+        assert_eq!(state.staged_calculations().len(), 2);
+        assert_eq!(state.staged_document_edit_count(), 3 + 1 + 2);
+
+        state
+            .queue_save(Path::new("saved.pdf"), CollisionPolicy::Replace, false)
+            .expect("queue save");
+        let commands = state.take_commands();
+        match commands.as_slice() {
+            [Command::Run {
+                job: JobKind::SaveWith { materialisation, .. },
+                ..
+            }] => {
+                assert_eq!(materialisation.form_calcs.len(), 2);
+                assert_eq!(materialisation.form_calcs[0].notation, "total=A+B");
+                assert_eq!(
+                    materialisation.form_calcs[1].notation,
+                    "total=ROUND(A*0.11, 2)"
+                );
+            }
+            other => panic!("expected one save command, got {}", other.len()),
+        }
+
+        state.clear_staged_calculations();
+        assert_eq!(state.staged_calculation_count(), 0);
+        assert!(state.staged_calculations().is_empty());
+    }
+
+    #[test]
+    fn a_new_field_carries_required_and_max_length_and_refuses_impossible_ones() {
+        let mut state = state_with_a_document();
+        state.ui.document_tools.field_name = "code".to_string();
+        state.ui.document_tools.field_kind = "text".to_string();
+        state.ui.document_tools.field_required = true;
+        state.ui.document_tools.field_max_length = "4".to_string();
+        state.stage_field_add().expect("stage");
+        let spec = &state.pending_edits.field_adds[0];
+        assert!(spec.required);
+        assert_eq!(spec.max_length, Some(4));
+
+        state.ui.document_tools.field_max_length = "0".to_string();
+        assert!(state.stage_field_add().is_err());
+        state.ui.document_tools.field_max_length = "abc".to_string();
+        assert!(state.stage_field_add().is_err());
+        state.ui.document_tools.field_max_length = "4".to_string();
+        state.ui.document_tools.field_kind = "checkbox".to_string();
+        assert!(state.stage_field_add().is_err());
+        state.ui.document_tools.field_max_length.clear();
+        state.ui.document_tools.field_kind = "pushbutton".to_string();
+        state.ui.document_tools.field_submit_url = "https://example.test/submit".to_string();
+        assert!(state.stage_field_add().is_err(), "a push button cannot be required");
+        assert_eq!(
+            state.pending_edits.field_adds.len(),
+            1,
+            "no refusal staged anything"
+        );
+
+        state
+            .queue_save(Path::new("saved.pdf"), CollisionPolicy::Replace, false)
+            .expect("queue save");
+        let commands = state.take_commands();
+        match commands.as_slice() {
+            [Command::Run {
+                job: JobKind::SaveWith { materialisation, .. },
+                ..
+            }] => {
+                assert!(materialisation.form_adds[0].required);
+                assert_eq!(materialisation.form_adds[0].max_length, Some(4));
+            }
+            other => panic!("expected one save command, got {}", other.len()),
+        }
     }
 }

@@ -52,6 +52,7 @@ const FIELD_FONT: &str = "Helv";
 const CHECK_ON: &str = "Yes";
 const CHECK_OFF: &str = "Off";
 /// `/Ff` bits from ISO 32000-1 Table 221.
+const FF_REQUIRED: i64 = 1 << 1;
 const FF_RADIO: i64 = 1 << 15;
 const FF_PUSHBUTTON: i64 = 1 << 16;
 
@@ -117,6 +118,12 @@ pub struct FieldSpec {
     pub options: Vec<String>,
     pub font_size: f64,
     pub submit_url: Option<String>,
+    /// Writes the `/Ff` Required bit. After additions, fills and calculations,
+    /// a required field this run added or filled must hold a value, or the
+    /// write is refused.
+    pub required: bool,
+    /// Text fields only: writes `/MaxLen` and refuses a longer value.
+    pub max_length: Option<u32>,
 }
 
 /// One field to fill by name. For a checkbox the value is `on`/`off` (also
@@ -180,6 +187,18 @@ pub enum FormRefusal {
     RadioOptionNotListed { name: String, value: String },
     InvalidSubmitUrl { url: String },
     PushButtonNotFillable { name: String },
+    InvalidMaxLength { name: String },
+    ValidationNotApplicable {
+        name: String,
+        rule: &'static str,
+        kind: String,
+    },
+    ValueTooLong {
+        name: String,
+        length: usize,
+        max: u32,
+    },
+    RequiredFieldEmpty { name: String },
 }
 
 impl FormRefusal {
@@ -199,6 +218,10 @@ impl FormRefusal {
             Self::RadioOptionNotListed { .. } => "radio_option_not_listed",
             Self::InvalidSubmitUrl { .. } => "invalid_submit_url",
             Self::PushButtonNotFillable { .. } => "push_button_not_fillable",
+            Self::InvalidMaxLength { .. } => "invalid_max_length",
+            Self::ValidationNotApplicable { .. } => "validation_not_applicable",
+            Self::ValueTooLong { .. } => "value_too_long",
+            Self::RequiredFieldEmpty { .. } => "required_field_empty",
         }
     }
 
@@ -246,6 +269,22 @@ impl FormRefusal {
             Self::PushButtonNotFillable { name } => format!(
                 "`{name}` is a push button; it submits the form and holds no value to fill."
             ),
+            Self::InvalidMaxLength { name } => format!(
+                "Field `{name}` has a maximum length of 0; a limit must be at least 1."
+            ),
+            Self::ValidationNotApplicable { name, rule, kind } => {
+                format!("`{name}` is a {kind} field; {rule} does not apply to it.")
+            }
+            Self::ValueTooLong {
+                name,
+                length,
+                max,
+            } => format!(
+                "Field `{name}` holds {length} characters, more than its maximum of {max}."
+            ),
+            Self::RequiredFieldEmpty { name } => {
+                format!("Field `{name}` is required but has no value.")
+            }
         }
     }
 
@@ -270,6 +309,8 @@ struct ExistingWidget {
     value: String,
     has_appearance: bool,
     calculated: bool,
+    /// `/MaxLen` from the field dictionary (falling back to the widget's own).
+    max_length: Option<u32>,
 }
 
 /// Applies additions, then fills, then calculations, in that order.
@@ -307,12 +348,66 @@ pub fn materialise(
         .into_iter()
         .map(|widget| (widget.name, widget.value))
         .collect();
+    let mut touched: BTreeSet<String> = adds
+        .iter()
+        .map(|spec| spec.name.trim().to_string())
+        .collect();
+    touched.extend(fills.iter().map(|fill| fill.name.clone()));
     for spec in calcs {
         let report = calc_one(doc, page_ids, helv, spec, &mut values)?;
+        if let Ok((target, _)) = parse_assignment(&spec.notation) {
+            touched.insert(target);
+        }
         reports.push(report);
     }
+    validate_touched(doc, page_ids, &touched)?;
 
     Ok(reports)
+}
+
+/// Refuses a write where a field this run added, filled or calculated breaks
+/// its own constraint. Fields the run did not touch are left alone: an editor
+/// must be able to save a form that arrived with unfilled required fields.
+fn validate_touched(
+    doc: &Document,
+    page_ids: &[ObjectId],
+    touched: &BTreeSet<String>,
+) -> CoreResult<()> {
+    for widget in widgets(doc, page_ids) {
+        if !touched.contains(&widget.name) {
+            continue;
+        }
+        if widget.flags & FF_REQUIRED != 0 && value_is_empty(&widget) {
+            return Err(FormRefusal::RequiredFieldEmpty {
+                name: widget.name.clone(),
+            }
+            .error());
+        }
+        if widget.ft == "Tx" {
+            if let Some(max) = widget.max_length {
+                let length = widget.value.chars().count();
+                if length > max as usize {
+                    return Err(FormRefusal::ValueTooLong {
+                        name: widget.name.clone(),
+                        length,
+                        max,
+                    }
+                    .error());
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// A text or dropdown value that is only whitespace is empty; a checkbox or
+/// radio group that is `Off` is empty.
+fn value_is_empty(widget: &ExistingWidget) -> bool {
+    match widget.ft.as_str() {
+        "Tx" | "Ch" => widget.value.trim().is_empty(),
+        "Btn" => widget.value.is_empty() || widget.value == CHECK_OFF,
+        _ => false,
+    }
 }
 
 /// Reads every widget annotation on the pages, with the value its field holds.
@@ -398,6 +493,10 @@ fn widgets(doc: &Document, page_ids: &[ObjectId]) -> Vec<ExistingWidget> {
                 .unwrap_or_default();
             let has_appearance = dict_get(dict, b"AP").is_some();
             let calculated = action_is_calculation(dict_get(field_dict, b"AA"));
+            let max_length = get_int(field_dict, b"MaxLen")
+                .or_else(|| get_int(dict, b"MaxLen"))
+                .filter(|value| *value > 0)
+                .map(|value| value as u32);
             out.push(ExistingWidget {
                 widget_id,
                 field_id,
@@ -410,6 +509,7 @@ fn widgets(doc: &Document, page_ids: &[ObjectId]) -> Vec<ExistingWidget> {
                 value,
                 has_appearance,
                 calculated,
+                max_length,
             });
         }
     }
@@ -629,6 +729,8 @@ fn add_one(
         .get(index)
         .ok_or_else(|| FormRefusal::PageNotFound { page: spec.page }.error())?;
 
+    validate_spec(spec.kind, &name, spec.required, spec.max_length)?;
+
     if names.contains(&name) {
         if spec.kind == FieldKind::Radio {
             return add_radio_button(doc, page_ids, page_id, spec, &name);
@@ -643,6 +745,39 @@ fn add_one(
             add_merged_field(doc, page_id, acro_id, helv, spec, name, names)
         }
     }
+}
+
+/// Checks that a field's constraints make sense for its kind before anything
+/// is written.
+fn validate_spec(
+    kind: FieldKind,
+    name: &str,
+    required: bool,
+    max_length: Option<u32>,
+) -> CoreResult<()> {
+    if max_length == Some(0) {
+        return Err(FormRefusal::InvalidMaxLength {
+            name: name.to_string(),
+        }
+        .error());
+    }
+    if max_length.is_some() && kind != FieldKind::Text {
+        return Err(FormRefusal::ValidationNotApplicable {
+            name: name.to_string(),
+            rule: "a maximum length",
+            kind: kind.as_str().to_string(),
+        }
+        .error());
+    }
+    if required && kind == FieldKind::PushButton {
+        return Err(FormRefusal::ValidationNotApplicable {
+            name: name.to_string(),
+            rule: "required",
+            kind: kind.as_str().to_string(),
+        }
+        .error());
+    }
+    Ok(())
 }
 
 /// Text, checkbox and dropdown: one object that is both the field and the
@@ -672,11 +807,27 @@ fn add_merged_field(
         string_object(format!("/{FIELD_FONT} {} Tf 0 g", effective_size(spec.font_size, spec.rect)).into_bytes()),
     );
 
+    if spec.required {
+        dict.set(b"Ff".as_slice(), integer_object(FF_REQUIRED));
+    }
+
     let mut value_text_out = String::new();
     let mut checked = None;
     match spec.kind {
         FieldKind::Text => {
             let value = spec.value.clone().unwrap_or_default();
+            if let Some(max) = spec.max_length {
+                let length = value.chars().count();
+                if length > max as usize {
+                    return Err(FormRefusal::ValueTooLong {
+                        name,
+                        length,
+                        max,
+                    }
+                    .error());
+                }
+                dict.set(b"MaxLen".as_slice(), integer_object(i64::from(max)));
+            }
             let ap_id = add_object(
                 doc,
                 Object::Stream(text_appearance(helv, spec.rect, &value, spec.font_size)),
@@ -766,7 +917,14 @@ fn add_radio_group(
     }
     let mut parent = Dictionary::new();
     parent.set(b"FT".as_slice(), name_object("Btn"));
-    parent.set(b"Ff".as_slice(), integer_object(FF_RADIO));
+    parent.set(
+        b"Ff".as_slice(),
+        integer_object(if spec.required {
+            FF_RADIO | FF_REQUIRED
+        } else {
+            FF_RADIO
+        }),
+    );
     parent.set(b"T".as_slice(), literal(&name));
     parent.set(b"V".as_slice(), name_object(CHECK_OFF));
     parent.set(b"Kids".as_slice(), array_object(Vec::new()));
@@ -809,6 +967,11 @@ fn add_radio_button(
             }
             .error()
         })?;
+    if spec.required {
+        if let Some(parent) = dictionary_mut(doc, group.field_id) {
+            set_object(parent, b"Ff", integer_object(FF_RADIO | FF_REQUIRED));
+        }
+    }
     let kids: Vec<ObjectId> = widgets(doc, page_ids)
         .into_iter()
         .filter(|widget| widget.field_id == group.field_id)
@@ -1288,7 +1451,7 @@ fn refresh_checkbox_appearance(doc: &mut Document, widget: &ExistingWidget) -> C
     Ok(())
 }
 
-fn parse_checkbox_value(name: &str, value: &str) -> CoreResult<bool> {
+pub fn parse_checkbox_value(name: &str, value: &str) -> CoreResult<bool> {
     match value.trim().to_ascii_lowercase().as_str() {
         "on" | "yes" | "true" | "1" | "checked" => Ok(true),
         "off" | "no" | "false" | "0" | "" => Ok(false),
@@ -1488,7 +1651,7 @@ fn literal(text: &str) -> Object {
     string_object(inner.as_bytes().to_vec())
 }
 
-fn format_calc_value(value: f64) -> String {
+pub fn format_calc_value(value: f64) -> String {
     if value.fract() == 0.0 && value.abs() < 1e15 {
         format!("{}", value as i64)
     } else {
@@ -1540,6 +1703,8 @@ mod tests {
             options: Vec::new(),
             font_size: 10.0,
             submit_url: None,
+            required: false,
+            max_length: None,
         }
     }
 
@@ -1631,6 +1796,8 @@ mod tests {
             options: Vec::new(),
             font_size: 0.0,
             submit_url: None,
+            required: false,
+            max_length: None,
         };
         let added = materialise(&mut doc, &[page_id], &[spec], &[], &[]).expect("added");
         assert_eq!(added[0].checked, Some(false));
@@ -1676,6 +1843,8 @@ mod tests {
             options: vec!["IDR".to_string(), "USD".to_string()],
             font_size: 10.0,
             submit_url: None,
+            required: false,
+            max_length: None,
         };
         let added = materialise(&mut doc, &[page_id], &[spec], &[], &[]).expect("added");
         let dict = dict_at(&doc, (added[0].object, 0)).expect("widget");
@@ -1791,6 +1960,8 @@ mod tests {
             options: Vec::new(),
             font_size: 0.0,
             submit_url: None,
+            required: false,
+            max_length: None,
         }
     }
 
@@ -1804,6 +1975,8 @@ mod tests {
             options: Vec::new(),
             font_size: 10.0,
             submit_url: Some(url.to_string()),
+            required: false,
+            max_length: None,
         }
     }
 
@@ -2076,5 +2249,236 @@ mod tests {
             .expect_err("invalid url");
             assert_eq!(error.detail.as_deref(), Some("invalid_submit_url"), "{url}");
         }
+    }
+
+    #[test]
+    fn a_required_field_and_a_max_length_are_written_and_enforced() {
+        let (mut doc, page_id) = document_with_page();
+        let mut code = text_spec("code", Some("ab"));
+        code.required = true;
+        code.max_length = Some(4);
+        materialise(&mut doc, &[page_id], &[code], &[], &[]).expect("added");
+        let fields = inspect(&doc, &[page_id]);
+        let dict = dict_at(&doc, (fields[0].object, 0)).expect("field");
+        assert_eq!(
+            get_int(dict, b"Ff").map(|flags| flags & FF_REQUIRED != 0),
+            Some(true)
+        );
+        assert_eq!(get_int(dict, b"MaxLen"), Some(4));
+
+        let too_long = materialise(
+            &mut doc,
+            &[page_id],
+            &[],
+            &[FieldFill {
+                name: "code".to_string(),
+                value: "abcde".to_string(),
+            }],
+            &[],
+        )
+        .expect_err("too long");
+        assert_eq!(too_long.detail.as_deref(), Some("value_too_long"));
+
+        let blank = materialise(
+            &mut doc,
+            &[page_id],
+            &[],
+            &[FieldFill {
+                name: "code".to_string(),
+                value: "  ".to_string(),
+            }],
+            &[],
+        )
+        .expect_err("required and blank");
+        assert_eq!(blank.detail.as_deref(), Some("required_field_empty"));
+
+        materialise(
+            &mut doc,
+            &[page_id],
+            &[],
+            &[FieldFill {
+                name: "code".to_string(),
+                value: "abcd".to_string(),
+            }],
+            &[],
+        )
+        .expect("fits");
+
+        let mut too_long_at_add = text_spec("short", Some("abc"));
+        too_long_at_add.max_length = Some(2);
+        let error = materialise(&mut doc, &[page_id], &[too_long_at_add], &[], &[])
+            .expect_err("initial value exceeds the limit");
+        assert_eq!(error.detail.as_deref(), Some("value_too_long"));
+    }
+
+    #[test]
+    fn a_required_field_filled_by_a_calculation_passes_and_an_empty_one_refuses() {
+        let (mut doc, page_id) = document_with_page();
+        let mut a = text_spec("A", Some("10"));
+        a.rect = PdfRect::new(50.0, 720.0, 150.0, 740.0);
+        let mut total = text_spec("total", Some("0"));
+        total.required = true;
+        total.rect = PdfRect::new(50.0, 660.0, 150.0, 680.0);
+        materialise(
+            &mut doc,
+            &[page_id],
+            &[a, total],
+            &[],
+            &[CalcSpec {
+                notation: "total=A*2".to_string(),
+            }],
+        )
+        .expect("the calculation gives the required field a value");
+
+        let (mut doc, page_id) = document_with_page();
+        let mut empty = text_spec("empty", None);
+        empty.required = true;
+        let refused = materialise(&mut doc, &[page_id], &[empty], &[], &[]).expect_err("no value");
+        assert_eq!(refused.detail.as_deref(), Some("required_field_empty"));
+    }
+
+    #[test]
+    fn a_required_checkbox_must_be_checked_and_a_required_radio_group_chooses() {
+        let (mut doc, page_id) = document_with_page();
+        let mut box_off = FieldSpec {
+            page: 1,
+            name: "agree".to_string(),
+            kind: FieldKind::Checkbox,
+            rect: PdfRect::new(50.0, 700.0, 64.0, 714.0),
+            value: None,
+            options: Vec::new(),
+            font_size: 0.0,
+            submit_url: None,
+            required: true,
+            max_length: None,
+        };
+        let refused = materialise(&mut doc, &[page_id], &[box_off.clone()], &[], &[])
+            .expect_err("required and unchecked");
+        assert_eq!(refused.detail.as_deref(), Some("required_field_empty"));
+
+        let (mut doc, page_id) = document_with_page();
+        box_off.value = Some("on".to_string());
+        materialise(&mut doc, &[page_id], &[box_off], &[], &[]).expect("checked at creation");
+
+        let (mut doc, page_id) = document_with_page();
+        let mut group = radio_spec("choice", "A", 700.0);
+        group.required = true;
+        let refused = materialise(&mut doc, &[page_id], &[group.clone()], &[], &[])
+            .expect_err("required radio with nothing chosen");
+        assert_eq!(refused.detail.as_deref(), Some("required_field_empty"));
+
+        let (mut doc, page_id) = document_with_page();
+        let mut group = radio_spec("choice", "A", 700.0);
+        group.required = true;
+        let reports = materialise(
+            &mut doc,
+            &[page_id],
+            &[group],
+            &[FieldFill {
+                name: "choice".to_string(),
+                value: "A".to_string(),
+            }],
+            &[],
+        )
+        .expect("chosen in the same run");
+        let parent_id = parent_of(&doc, (reports[0].object, 0));
+        let parent = dict_at(&doc, parent_id).expect("parent");
+        assert_eq!(
+            get_int(parent, b"Ff").map(|flags| flags & (FF_RADIO | FF_REQUIRED)),
+            Some(FF_RADIO | FF_REQUIRED)
+        );
+    }
+
+    #[test]
+    fn validation_refuses_rules_that_do_not_fit_the_field_kind() {
+        let (mut doc, page_id) = document_with_page();
+        let mut zero = text_spec("code", None);
+        zero.max_length = Some(0);
+        let error = materialise(&mut doc, &[page_id], &[zero], &[], &[]).expect_err("zero limit");
+        assert_eq!(error.detail.as_deref(), Some("invalid_max_length"));
+
+        let (mut doc, page_id) = document_with_page();
+        let mut checkbox = FieldSpec {
+            page: 1,
+            name: "agree".to_string(),
+            kind: FieldKind::Checkbox,
+            rect: PdfRect::new(50.0, 700.0, 64.0, 714.0),
+            value: None,
+            options: Vec::new(),
+            font_size: 0.0,
+            submit_url: None,
+            required: false,
+            max_length: Some(3),
+        };
+        let error = materialise(&mut doc, &[page_id], &[checkbox.clone()], &[], &[])
+            .expect_err("max length on a checkbox");
+        assert_eq!(error.detail.as_deref(), Some("validation_not_applicable"));
+        assert!(error.message.contains("checkbox"), "{}", error.message);
+
+        let (mut doc, page_id) = document_with_page();
+        let mut button = push_button_spec("send", "Send", "https://example.com/submit");
+        button.required = true;
+        let error = materialise(&mut doc, &[page_id], &[button], &[], &[]).expect_err("required button");
+        assert_eq!(error.detail.as_deref(), Some("validation_not_applicable"));
+        assert!(error.message.contains("pushbutton"), "{}", error.message);
+
+        checkbox.max_length = None;
+        checkbox.required = true;
+        checkbox.value = Some("off".to_string());
+        let error = materialise(&mut doc, &[page_id], &[checkbox], &[], &[])
+            .expect_err("required checkbox off");
+        assert_eq!(error.detail.as_deref(), Some("required_field_empty"));
+    }
+
+    #[test]
+    fn a_required_field_the_run_did_not_touch_is_left_alone() {
+        let (mut doc, page_id) = document_with_page();
+        let mut foreign = text_spec("foreign", None);
+        foreign.rect = PdfRect::new(50.0, 660.0, 150.0, 680.0);
+        materialise(
+            &mut doc,
+            &[page_id],
+            &[text_spec("other", Some("1")), foreign],
+            &[],
+            &[],
+        )
+        .expect("added");
+        let fields = inspect(&doc, &[page_id]);
+        let foreign_id = (
+            fields
+                .iter()
+                .find(|field| field.name == "foreign")
+                .expect("foreign")
+                .object,
+            0,
+        );
+        if let Some(dict) = dictionary_mut(&mut doc, foreign_id) {
+            set_object(dict, b"Ff", integer_object(FF_REQUIRED));
+        }
+
+        materialise(
+            &mut doc,
+            &[page_id],
+            &[],
+            &[FieldFill {
+                name: "other".to_string(),
+                value: "2".to_string(),
+            }],
+            &[],
+        )
+        .expect("an untouched required field does not refuse the write");
+
+        let refused = materialise(
+            &mut doc,
+            &[page_id],
+            &[],
+            &[FieldFill {
+                name: "foreign".to_string(),
+                value: String::new(),
+            }],
+            &[],
+        )
+        .expect_err("filling it blank is judged");
+        assert_eq!(refused.detail.as_deref(), Some("required_field_empty"));
     }
 }
