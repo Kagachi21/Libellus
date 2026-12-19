@@ -11,6 +11,7 @@ use std::collections::BTreeMap;
 use lopdf::{Dictionary, Document, Object, ObjectId};
 use serde::{Deserialize, Serialize};
 
+use crate::color::Rgb;
 use crate::error::CoreResult;
 use crate::font_subset::{self, FontFace};
 use crate::layout::{Block, Font};
@@ -26,6 +27,31 @@ use super::Refusal;
 /// The leading used for reflowed lines, as a multiple of the font size.
 const LEADING_FACTOR: f64 = 1.2;
 
+/// Horizontal alignment of the reflowed lines inside the block's original width.
+///
+/// Left is the default because a replacement written where the old block started
+/// is the least surprising result when the user changes only the words.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum TextAlign {
+    #[default]
+    Left,
+    Center,
+    Right,
+}
+
+impl TextAlign {
+    pub const ALL: [TextAlign; 3] = [TextAlign::Left, TextAlign::Center, TextAlign::Right];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            TextAlign::Left => "Left",
+            TextAlign::Center => "Centre",
+            TextAlign::Right => "Right",
+        }
+    }
+}
+
 /// One requested replacement. `page` and `block` are 1-based at the boundary.
 #[derive(Debug, Clone, PartialEq)]
 pub struct EditSpec {
@@ -36,6 +62,14 @@ pub struct EditSpec {
     /// FR-94. `None` keeps the block's own face; `Some` subsets and embeds this
     /// face, and the edit is written with two-byte CID codes.
     pub font_face: Option<FontFace>,
+    /// `None` keeps the block's own size. The size is also what the new text is
+    /// measured and wrapped at, so a larger size wraps earlier.
+    pub font_size: Option<f64>,
+    /// `None` leaves the page's fill colour untouched. `Some` writes `rg` before
+    /// the text object, never inside it: colour is not a text-object operator.
+    pub fill: Option<Rgb>,
+    /// Where each reflowed line starts inside the block's original width.
+    pub align: TextAlign,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -179,7 +213,7 @@ pub fn materialise(
 
         replace_contents(doc, page_id, &entries, &replacements)?;
 
-        let size = spec.block_model.font.size_pt;
+        let size = spec.font_size.unwrap_or(spec.block_model.font.size_pt);
         let width = spec.block_model.box_.width();
         if !size.is_finite() || size <= 0.0 || !width.is_finite() || width <= 0.0 {
             return Err(Refusal::FontMetricsUnavailable {
@@ -192,15 +226,16 @@ pub fn materialise(
 
         let mut builder = ContentBuilder::new();
         builder.save_state();
+        if let Some(fill) = spec.fill {
+            let (red, green, blue) = fill.as_f64();
+            builder.set_fill_colour(red, green, blue);
+        }
         builder.begin_text();
         builder.set_font(&resource.resource, size);
         let leading = size * LEADING_FACTOR;
         for (index, line) in lines.iter().enumerate() {
-            let at = if index == 0 {
-                matrix
-            } else {
-                matrix.translated(0.0, -leading * index as f64)
-            };
+            let shift = align_shift(spec.align, measure(line, &resource, size), width);
+            let at = matrix.translated(shift, -leading * index as f64);
             builder.set_text_matrix(at.a, at.b, at.c, at.d, at.e, at.f);
             let prepared = rtl::prepare(line);
             if prepared.rtl {
@@ -392,6 +427,19 @@ fn measure(text: &str, font: &PreparedFont, size: f64) -> f64 {
         .sum()
 }
 
+/// How far a line of `line_width` starts from the block's left edge.
+///
+/// A line wider than the block (a single word that could not wrap) is never
+/// shifted left of the origin: `max(0.0)` keeps it inside the block's start.
+fn align_shift(align: TextAlign, line_width: f64, width: f64) -> f64 {
+    let spare = (width - line_width).max(0.0);
+    match align {
+        TextAlign::Left => 0.0,
+        TextAlign::Center => spare / 2.0,
+        TextAlign::Right => spare,
+    }
+}
+
 fn wrap(text: &str, font: &PreparedFont, size: f64, width: f64) -> Vec<String> {
     let mut out = Vec::new();
     for paragraph in text.split('\n') {
@@ -458,6 +506,16 @@ mod tests {
     #[test]
     fn a_subset_prefix_does_not_change_the_font_match() {
         assert_eq!(font_key("ABCDEF+SourceSans3"), font_key("SourceSans3"));
+    }
+
+    #[test]
+    fn alignment_keeps_every_line_inside_the_block_width() {
+        assert_eq!(align_shift(TextAlign::Left, 40.0, 100.0), 0.0);
+        assert_eq!(align_shift(TextAlign::Center, 40.0, 100.0), 30.0);
+        assert_eq!(align_shift(TextAlign::Right, 40.0, 100.0), 60.0);
+        assert_eq!(align_shift(TextAlign::Right, 120.0, 100.0), 0.0);
+        assert_eq!(align_shift(TextAlign::Center, 120.0, 100.0), 0.0);
+        assert_eq!(TextAlign::default(), TextAlign::Left);
     }
 
     #[test]

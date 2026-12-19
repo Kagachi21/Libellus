@@ -1101,6 +1101,7 @@ fn tool_categories() -> Vec<ToolCategory> {
             title: "Edit Konten",
             subtitle: "Teks, gambar, layout",
             tools: vec![
+                ToolCard { icon: "📝", title: "Edit Teks", desc: "Ganti teks, font, ukuran, warna, alignment", act: || Act::Run(CommandId::EditText) },
                 ToolCard { icon: "🔢", title: "Header & Footer", desc: "Nomor halaman otomatis", act: || Act::Overlay(OverlayKind::HeaderFooter) },
                 ToolCard { icon: "💧", title: "Watermark", desc: "Teks atau gambar", act: || Act::Overlay(OverlayKind::Text) },
                 ToolCard { icon: "🏷️", title: "Stempel", desc: "Approved, draft, custom", act: || Act::Overlay(OverlayKind::Stamp) },

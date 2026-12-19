@@ -43,6 +43,7 @@ pub mod save;
 pub mod scan;
 pub mod settings;
 pub mod shortcuts;
+pub mod text_edit;
 pub mod tools;
 
 pub fn show(ctx: &egui::Context, state: &mut AppState) {
@@ -90,6 +91,10 @@ pub fn show(ctx: &egui::Context, state: &mut AppState) {
         Modal::Overlay => (
             "Watermark and stamps",
             "Stage a baked mark for the next Save. The dialog never writes the PDF.",
+        ),
+        Modal::EditText => (
+            "Edit text",
+            "Pick a paragraph block and replace its text, font, size, colour or alignment. Staged for the next Save.",
         ),
         Modal::Tools => (
             "Tools",
@@ -172,6 +177,7 @@ pub fn show(ctx: &egui::Context, state: &mut AppState) {
                 Modal::Password => password::show(ui, state),
                 Modal::Annotate => annotate::show(ui, state),
                 Modal::Overlay => overlay::show(ui, state),
+                Modal::EditText => text_edit::show(ui, state),
                 Modal::Tools => tools::show(ui, state),
                 Modal::Import => import::show(ui, state),
                 Modal::Office => office::show(ui, state),

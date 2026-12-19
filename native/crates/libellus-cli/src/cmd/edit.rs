@@ -66,6 +66,9 @@ pub fn run(args: &EditArgs) -> CommandResult {
         text: args.text.clone(),
         block_model: chosen,
         font_face: face,
+        font_size: None,
+        fill: None,
+        align: libellus_core::edit::TextAlign::Left,
     };
     let materialisation = Materialisation {
         edits: vec![spec],

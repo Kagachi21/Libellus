@@ -106,7 +106,7 @@ pub use compare::{
 };
 pub use compress::{CompressPreset, CompressReport, CompressSpec, COMPRESS_LIMITATION};
 pub use docx::{write as write_docx, DocxExport, LAYOUT_NOT_RECONSTRUCTED};
-pub use edit::{EditReport, EditSpec, Refusal};
+pub use edit::{EditReport, EditSpec, Refusal, TextAlign};
 pub use error::{CoreError, CoreResult, ErrorCode};
 pub use export::job::{
     page_path as export_page_path, ExportFile, ExportFormat, ExportPage, ExportSpec,

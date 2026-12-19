@@ -9,7 +9,7 @@ mod paragraph;
 pub mod rtl;
 pub(crate) mod stream;
 
-pub use paragraph::{materialise, EditReport, EditSpec};
+pub use paragraph::{materialise, EditReport, EditSpec, TextAlign};
 pub use rtl::{
     caret_after_last_visual, caret_from_visual, logical_actual, prepare as prepare_line,
     selection_from_visual, shaped_logical, PreparedLine,

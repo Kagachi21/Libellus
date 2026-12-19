@@ -154,6 +154,8 @@ pub struct PendingDocumentEdits {
     pub redactions: Vec<libellus_core::RedactionSpec>,
     pub image_redactions: Vec<libellus_core::ImageRedactionSpec>,
     pub signatures: Vec<libellus_core::SignatureSpec>,
+    /// FR-93/FR-94 direct text replacements staged from the text edit dialog.
+    pub edits: Vec<libellus_core::EditSpec>,
 }
 
 /// Ink width in page points. It is fixed because the Markup dialog offers no
@@ -532,6 +534,232 @@ impl AppState {
         self.ui.overlay.kind = kind;
         self.ui.overlay.font_size = kind.default_font_size().to_string();
         self.open_overlay(None);
+    }
+
+    /// Opens the direct text edit dialog (FR-93) and loads page 1's blocks.
+    pub fn open_text_edit(&mut self, focus: Option<egui::Id>) {
+        self.ui.text_edit.notice = None;
+        self.ui.open_modal(Modal::EditText, focus);
+        self.load_text_edit_page();
+    }
+
+    /// Loads the FR-92 paragraph blocks for the page typed in the dialog.
+    ///
+    /// The layout is built from the text the render worker extracted for that
+    /// source page. When the tab has no text for the page yet, one extraction
+    /// is queued and the dialog waits for `TextExtracted`; the app never
+    /// clusters glyphs into blocks on its own.
+    pub fn load_text_edit_page(&mut self) {
+        if self.active_tab().is_none() {
+            self.ui.text_edit.blocks.clear();
+            self.ui.text_edit.selected = None;
+            self.ui.text_edit.loading = false;
+            self.ui.text_edit.notice = Some("Open a document first.".to_string());
+            return;
+        }
+        let page_number = match self.ui.text_edit.page.trim().parse::<u32>() {
+            Ok(value) if value >= 1 => value,
+            _ => {
+                self.ui.text_edit.blocks.clear();
+                self.ui.text_edit.selected = None;
+                self.ui.text_edit.loading = false;
+                self.ui.text_edit.notice =
+                    Some("Page must be a whole number starting at 1.".to_string());
+                return;
+            }
+        };
+        let loaded = {
+            let tab = self.active_tab().expect("checked above");
+            let page_count = tab.model().page_count();
+            match tab
+                .model()
+                .pages
+                .get(page_number.saturating_sub(1) as usize)
+            {
+                None => Err(format!(
+                    "Page {page_number} does not exist; this document has {page_count} page(s)."
+                )),
+                Some(entry) => {
+                    let source_index = entry.source_index;
+                    let key = entry.source_key.clone();
+                    let cached = tab.text(source_index).to_vec();
+                    Ok((source_index, key, cached))
+                }
+            }
+        };
+        let (source_index, key, cached) = match loaded {
+            Ok(value) => value,
+            Err(message) => {
+                self.ui.text_edit.blocks.clear();
+                self.ui.text_edit.selected = None;
+                self.ui.text_edit.loading = false;
+                self.ui.text_edit.notice = Some(message);
+                return;
+            }
+        };
+        self.ui.text_edit.source_index = Some(source_index);
+        self.ui.text_edit.notice = None;
+        if cached.is_empty() {
+            self.ui.text_edit.blocks.clear();
+            self.ui.text_edit.selected = None;
+            self.ui.text_edit.loading = true;
+            let generation = self
+                .active_tab_mut()
+                .map(|tab| tab.next_text_generation())
+                .unwrap_or(0);
+            self.queue(Command::ExtractText {
+                key,
+                index: source_index,
+                generation,
+            });
+            return;
+        }
+        self.apply_text_edit_blocks(&cached);
+    }
+
+    /// Turns extracted lines into the paragraph list the dialog shows.
+    fn apply_text_edit_blocks(&mut self, lines: &[libellus_core::TextLine]) {
+        match libellus_core::layout::blocks(lines) {
+            Ok(blocks) => {
+                if self
+                    .ui
+                    .text_edit
+                    .selected
+                    .is_some_and(|index| index >= blocks.len())
+                {
+                    self.ui.text_edit.selected = None;
+                }
+                if blocks.is_empty() {
+                    self.ui.text_edit.notice = Some(
+                        "No selectable text was found on this page. If it is a scan, make it searchable (OCR) first."
+                            .to_string(),
+                    );
+                }
+                self.ui.text_edit.blocks = blocks;
+                self.ui.text_edit.loading = false;
+            }
+            Err(error) => {
+                self.ui.text_edit.blocks.clear();
+                self.ui.text_edit.selected = None;
+                self.ui.text_edit.loading = false;
+                self.ui.text_edit.notice = Some(error.user_message());
+            }
+        }
+    }
+
+    /// Chooses one block and seeds the fields from its current text and size.
+    pub fn select_text_edit_block(&mut self, index: usize) {
+        let Some(block) = self.ui.text_edit.blocks.get(index).cloned() else {
+            return;
+        };
+        let size = block.font.size_pt;
+        let size_text = if (size - size.round()).abs() < 0.005 {
+            format!("{}", size.round())
+        } else {
+            format!("{size:.2}")
+        };
+        self.ui.text_edit.selected = Some(index);
+        self.ui.text_edit.text = block.text.clone();
+        self.ui.text_edit.font_size = size_text;
+        self.ui.text_edit.notice = None;
+    }
+
+    /// Stages one block replacement for the next Save.
+    ///
+    /// Every value is validated here, before anything is staged: a half-typed
+    /// size or a malformed colour comes back as a sentence for the dialog, and
+    /// a refusal leaves the staged list untouched.
+    pub fn stage_text_edit(&mut self) -> Result<(), String> {
+        let Some(tab) = self.active_tab() else {
+            return Err("Open a document first.".to_string());
+        };
+        let page_number = self
+            .ui
+            .text_edit
+            .page
+            .trim()
+            .parse::<u32>()
+            .ok()
+            .filter(|value| *value >= 1)
+            .ok_or_else(|| "Page must be a whole number starting at 1.".to_string())?;
+        if page_number as usize > tab.model().page_count() {
+            return Err(format!(
+                "Page {page_number} does not exist; this document has {} page(s).",
+                tab.model().page_count()
+            ));
+        }
+        let selected = self
+            .ui
+            .text_edit
+            .selected
+            .ok_or_else(|| "Choose a text block to replace.".to_string())?;
+        let block = self
+            .ui
+            .text_edit
+            .blocks
+            .get(selected)
+            .cloned()
+            .ok_or_else(|| "The chosen block is not on this page. Load the page again.".to_string())?;
+
+        let font_size = match self.ui.text_edit.font_size.trim() {
+            "" => None,
+            text => {
+                let value = text
+                    .parse::<f64>()
+                    .map_err(|_| "Font size must be a number of points.".to_string())?;
+                if !value.is_finite() || value <= 0.0 || value > 1000.0 {
+                    return Err("Font size must be between 0 and 1000 points.".to_string());
+                }
+                Some(value)
+            }
+        };
+        let fill = match self.ui.text_edit.colour.trim() {
+            "" => None,
+            text => Some(
+                Rgb::parse_hex(text)
+                    .ok_or_else(|| "Colour must be #RRGGBB, for example #1F2937.".to_string())?,
+            ),
+        };
+        let face_name = self.ui.text_edit.font_name.trim().to_string();
+        let face_path = self.ui.text_edit.font_path.trim().to_string();
+        let font_face = match (face_name.is_empty(), face_path.is_empty()) {
+            (true, true) => None,
+            (false, false) => {
+                let path = PathBuf::from(&face_path);
+                if !path.is_file() {
+                    return Err(format!(
+                        "{} is not a font file. Supply a TrueType (.ttf) file.",
+                        path.display()
+                    ));
+                }
+                Some(libellus_core::FontFace {
+                    name: face_name,
+                    path,
+                })
+            }
+            _ => {
+                return Err(
+                    "A custom font needs both a face name and a TrueType file.".to_string(),
+                )
+            }
+        };
+
+        let spec = libellus_core::EditSpec {
+            page: page_number,
+            block: block.index.saturating_add(1),
+            text: self.ui.text_edit.text.clone(),
+            block_model: block,
+            font_face,
+            font_size,
+            fill,
+            align: self.ui.text_edit.align,
+        };
+        self.pending_edits.edits.push(spec);
+        self.ui.text_edit.notice = Some(
+            "Text edit staged for the next Save. The block is not changed until then."
+                .to_string(),
+        );
+        Ok(())
     }
 
     /// Opens document tools at one section.
@@ -1885,6 +2113,17 @@ impl AppState {
             + edits.redactions.len()
             + edits.image_redactions.len()
             + edits.signatures.len()
+            + edits.edits.len()
+    }
+
+    /// How many direct text replacements are waiting for the next Save.
+    pub fn staged_text_edit_count(&self) -> usize {
+        self.pending_edits.edits.len()
+    }
+
+    /// Drops every staged text replacement without touching the document.
+    pub fn clear_staged_text_edits(&mut self) {
+        self.pending_edits.edits.clear();
     }
 
     fn export_destination(&self, format: ExportFormat) -> String {
@@ -3119,6 +3358,7 @@ impl AppState {
             redactions: edits.redactions.clone(),
             image_redactions: edits.image_redactions.clone(),
             certificate_signatures: edits.signatures.clone(),
+            edits: edits.edits.clone(),
             ..Materialisation::default()
         }
     }
@@ -3345,6 +3585,14 @@ impl AppState {
                 lines,
             } => {
                 let mut applied = false;
+                let waiting_for = if self.ui.modal == Some(Modal::EditText)
+                    && self.ui.text_edit.loading
+                {
+                    self.ui.text_edit.source_index
+                } else {
+                    None
+                };
+                let mut edit_lines: Option<Vec<libellus_core::TextLine>> = None;
                 if let Some(tab) = self.active_tab_mut() {
                     let names_source = tab
                         .model()
@@ -3352,9 +3600,15 @@ impl AppState {
                         .iter()
                         .any(|page| page.source_key == key);
                     if names_source && generation == tab.text_generation() {
+                        if waiting_for == Some(index) {
+                            edit_lines = Some(lines.clone());
+                        }
                         tab.set_text(index, lines);
                         applied = true;
                     }
+                }
+                if let Some(lines) = edit_lines {
+                    self.apply_text_edit_blocks(&lines);
                 }
                 if !applied {
                     self.notify(
@@ -3935,6 +4189,7 @@ impl AppState {
             CommandId::CropPages => self.open_crop(focus),
             CommandId::Annotate => self.open_annotate(focus),
             CommandId::Overlay => self.open_overlay(focus),
+            CommandId::EditText => self.open_text_edit(focus),
             CommandId::Tools => {
                 let kind = self.ui.tools.kind;
                 self.open_tools(kind, focus);
@@ -5940,5 +6195,147 @@ mod tests {
         });
         assert!(reason.contains("ai-packs"));
         assert!(reason.contains("Import a pack directory"));
+    }
+
+    fn text_line(text: &str, left: f64, top: f64, font: &str, size: f64) -> libellus_core::TextLine {
+        let mut chars = Vec::new();
+        for (index, ch) in text.chars().enumerate() {
+            let x = left + index as f64 * size * 0.5;
+            chars.push(libellus_core::TextChar::new(
+                ch,
+                x,
+                top - size,
+                x + size * 0.5,
+                top,
+                Some(font.to_string()),
+                Some(size),
+            ));
+        }
+        libellus_core::TextLine::new(text, chars)
+    }
+
+    #[test]
+    fn opening_text_edit_requests_the_page_text_and_builds_blocks_when_it_arrives() {
+        let mut state = state_with_a_document();
+        let (key, index) = {
+            let tab = state.tabs.active_tab().expect("tab");
+            (tab.model().pages[0].source_key.clone(), tab.model().pages[0].source_index)
+        };
+        assert_eq!(state.run(CommandId::EditText, None), CommandOutcome::Ran);
+        assert_eq!(state.ui.modal, Some(Modal::EditText));
+        assert!(state.ui.text_edit.loading, "a page with no cached text queues extraction");
+
+        let commands = state.take_commands();
+        let generation = match commands.as_slice() {
+            [Command::ExtractText {
+                index: sent,
+                generation,
+                ..
+            }] => {
+                assert_eq!(*sent, index);
+                *generation
+            }
+            other => panic!("expected one ExtractText command, got {}", other.len()),
+        };
+
+        state.apply_event(Event::TextExtracted {
+            key,
+            index,
+            generation,
+            lines: vec![text_line("Hello world", 72.0, 700.0, "F1", 12.0)],
+        });
+        assert!(!state.ui.text_edit.loading);
+        assert_eq!(state.ui.text_edit.blocks.len(), 1);
+        assert_eq!(state.ui.text_edit.blocks[0].text, "Hello world");
+    }
+
+    #[test]
+    fn a_staged_text_edit_carries_its_style_and_reaches_the_materialisation() {
+        let mut state = state_with_a_document();
+        state
+            .tabs
+            .active_tab_mut()
+            .expect("tab")
+            .set_text(0, vec![text_line("Hello", 72.0, 700.0, "F1", 12.0)]);
+        state.open_text_edit(None);
+        assert!(!state.ui.text_edit.loading);
+        assert_eq!(state.ui.text_edit.blocks.len(), 1);
+
+        state.select_text_edit_block(0);
+        assert_eq!(state.ui.text_edit.text, "Hello");
+        assert_eq!(state.ui.text_edit.font_size, "12");
+
+        state.ui.text_edit.text = "New words".to_string();
+        state.ui.text_edit.font_size = "14.5".to_string();
+        state.ui.text_edit.colour = "#FF8000".to_string();
+        state.ui.text_edit.align = libellus_core::edit::TextAlign::Right;
+        state.stage_text_edit().expect("stage");
+        assert_eq!(state.staged_text_edit_count(), 1);
+
+        let spec = &state.pending_edits.edits[0];
+        assert_eq!(spec.page, 1);
+        assert_eq!(spec.block, 1);
+        assert_eq!(spec.text, "New words");
+        assert_eq!(spec.font_size, Some(14.5));
+        assert_eq!(spec.fill, Some(Rgb::new(255, 128, 0)));
+        assert_eq!(spec.align, libellus_core::edit::TextAlign::Right);
+        assert!(spec.font_face.is_none());
+
+        state
+            .queue_save(Path::new("saved.pdf"), CollisionPolicy::Replace, false)
+            .expect("queue save");
+        let commands = state.take_commands();
+        match commands.as_slice() {
+            [Command::Run {
+                job: JobKind::SaveWith { materialisation, .. },
+                ..
+            }] => {
+                assert_eq!(materialisation.edits.len(), 1);
+                assert_eq!(materialisation.edits[0].text, "New words");
+            }
+            other => panic!("expected one save command, got {}", other.len()),
+        }
+    }
+
+    #[test]
+    fn a_bad_text_edit_is_refused_before_it_is_staged() {
+        let mut state = state_with_a_document();
+        state
+            .tabs
+            .active_tab_mut()
+            .expect("tab")
+            .set_text(0, vec![text_line("Hello", 72.0, 700.0, "F1", 12.0)]);
+        state.open_text_edit(None);
+
+        // No block chosen yet.
+        assert!(state.stage_text_edit().is_err());
+        state.select_text_edit_block(0);
+
+        state.ui.text_edit.font_size = "huge".to_string();
+        assert!(state.stage_text_edit().is_err());
+        state.ui.text_edit.font_size = "12".to_string();
+
+        state.ui.text_edit.colour = "red".to_string();
+        assert!(state.stage_text_edit().is_err());
+        state.ui.text_edit.colour.clear();
+
+        // A custom face needs both fields.
+        state.ui.text_edit.font_name = "Inter".to_string();
+        assert!(state.stage_text_edit().is_err());
+        state.ui.text_edit.font_path = "C:\\Fonts\\missing.ttf".to_string();
+        assert!(state.stage_text_edit().is_err());
+        state.ui.text_edit.font_name.clear();
+        state.ui.text_edit.font_path.clear();
+
+        state.ui.text_edit.page = "9".to_string();
+        assert!(state.stage_text_edit().is_err());
+        state.ui.text_edit.page = "1".to_string();
+
+        assert_eq!(state.staged_text_edit_count(), 0, "no refusal staged anything");
+        state.stage_text_edit().expect("the corrected edit stages");
+        assert_eq!(state.staged_text_edit_count(), 1);
+
+        state.clear_staged_text_edits();
+        assert_eq!(state.staged_text_edit_count(), 0);
     }
 }

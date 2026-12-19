@@ -523,6 +523,53 @@ impl OfficeForm {
     }
 }
 
+/// Fields for the direct text edit dialog (FR-93/FR-94).
+///
+/// `blocks` is the FR-92 paragraph model for the page, built from the text the
+/// render worker extracted. The dialog never groups glyphs itself: it lists the
+/// blocks core produced and stages one `EditSpec` for the next Save.
+#[derive(Debug, Clone)]
+pub struct TextEditForm {
+    /// Output page number, 1-based.
+    pub page: String,
+    pub blocks: Vec<libellus_core::layout::Block>,
+    /// True while the page's text extraction is in flight.
+    pub loading: bool,
+    /// The source page whose text produced `blocks`.
+    pub source_index: Option<u32>,
+    /// Index into `blocks` of the block being edited.
+    pub selected: Option<usize>,
+    pub text: String,
+    /// Empty keeps the block's own size.
+    pub font_size: String,
+    /// Empty keeps the page's fill colour.
+    pub colour: String,
+    pub align: libellus_core::edit::TextAlign,
+    /// Optional custom TrueType face: both fields or neither.
+    pub font_name: String,
+    pub font_path: String,
+    pub notice: Option<String>,
+}
+
+impl TextEditForm {
+    pub fn new() -> Self {
+        Self {
+            page: "1".to_string(),
+            blocks: Vec::new(),
+            loading: false,
+            source_index: None,
+            selected: None,
+            text: String::new(),
+            font_size: String::new(),
+            colour: String::new(),
+            align: libellus_core::edit::TextAlign::Left,
+            font_name: String::new(),
+            font_path: String::new(),
+            notice: None,
+        }
+    }
+}
+
 /// Fields for the screen-capture dialog.
 ///
 /// Capture writes a scratch PNG through the core platform module; the output
@@ -923,6 +970,9 @@ pub enum Modal {
     /// Watermarks, stamps, numbering, backgrounds and quick signatures. Every
     /// one is staged for the next Save, never written by the dialog itself.
     Overlay,
+    /// Direct text edit: replace one paragraph block's words, face, size,
+    /// colour and alignment. Staged for the next Save.
+    EditText,
     /// Merge, split, compress, metadata and sanitise. Unlike Overlay these
     /// tools write a new file when their Run button is pressed.
     Tools,
@@ -1125,6 +1175,8 @@ pub struct UiState {
     /// The one overlay dialog's fields, kept between openings so a correction
     /// does not start from an empty form.
     pub overlay: OverlayForm,
+    /// Direct text edit dialog's page, blocks and fields.
+    pub text_edit: TextEditForm,
     /// The one Tools dialog's fields, kept between tool switches so a path typed
     /// for a merge is still there after checking a split range.
     pub tools: ToolsForm,
@@ -1202,6 +1254,7 @@ impl UiState {
             annotate_drawing: false,
             mark_capture: MarkCapture::default(),
             overlay: OverlayForm::new(),
+            text_edit: TextEditForm::new(),
             tools: ToolsForm::new(),
             insert_pages: InsertPagesForm::new(),
             protect: ProtectForm::new(),

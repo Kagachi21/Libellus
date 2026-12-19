@@ -60,6 +60,7 @@ pub enum CommandId {
     CropPages,
     Annotate,
     Overlay,
+    EditText,
     Comments,
     ZoomIn,
     ZoomOut,
@@ -90,7 +91,7 @@ pub enum CommandId {
 impl CommandId {
     /// Every id, so a test can prove the table is complete.
     #[allow(dead_code)]
-    pub const ALL: [CommandId; 54] = [
+    pub const ALL: [CommandId; 55] = [
         CommandId::Open,
         CommandId::Capture,
         CommandId::Scan,
@@ -120,6 +121,7 @@ impl CommandId {
         CommandId::CropPages,
         CommandId::Annotate,
         CommandId::Overlay,
+        CommandId::EditText,
         CommandId::Comments,
         CommandId::ZoomIn,
         CommandId::ZoomOut,
@@ -407,7 +409,7 @@ impl CommandSpec {
 /// A `static` rather than a `const` so `spec` can return a reference into it: a
 /// `const` array is a value, and borrowing one yields a reference into a temporary
 /// that dies at the end of the expression.
-pub static COMMANDS: [CommandSpec; 54] = [
+pub static COMMANDS: [CommandSpec; 55] = [
     CommandSpec {
         id: CommandId::Open,
         label: "Open file",
@@ -655,6 +657,16 @@ pub static COMMANDS: [CommandSpec; 54] = [
         label: "Watermark / stamp",
         category: Category::Edit,
         shortcut: None,
+        rule: Rule::NeedsEditableDocument,
+        pending: None,
+    },
+    CommandSpec {
+        id: CommandId::EditText,
+        label: "Edit text",
+        category: Category::Edit,
+        shortcut: None,
+        // A staged replacement is written by Save, so a read-only document
+        // must not offer it.
         rule: Rule::NeedsEditableDocument,
         pending: None,
     },
@@ -982,6 +994,7 @@ mod tests {
             CommandId::Search,
             CommandId::CropPages,
             CommandId::Annotate,
+            CommandId::EditText,
             CommandId::Comments,
             CommandId::Merge,
             CommandId::Split,
@@ -1065,6 +1078,7 @@ mod tests {
             CommandId::DeletePages,
             CommandId::RotatePageClockwise,
             CommandId::Annotate,
+            CommandId::EditText,
             CommandId::Metadata,
         ] {
             assert_eq!(
