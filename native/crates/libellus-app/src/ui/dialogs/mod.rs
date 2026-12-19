@@ -22,6 +22,7 @@ use crate::theme;
 
 pub mod annotate;
 pub mod assistant;
+pub mod attachments;
 pub mod capture;
 pub mod connections;
 pub mod compare;
@@ -100,6 +101,10 @@ pub fn show(ctx: &egui::Context, state: &mut AppState) {
         Modal::ImageEdit => (
             "Edit image",
             "Pick an image on the page and replace, crop, rotate, resize or fade it. Staged for the next Save.",
+        ),
+        Modal::Attachments => (
+            "Attachments",
+            "Files embedded in this PDF: list them, extract one, or attach another for the next Save.",
         ),
         Modal::Tools => (
             "Tools",
@@ -184,6 +189,7 @@ pub fn show(ctx: &egui::Context, state: &mut AppState) {
                 Modal::Overlay => overlay::show(ui, state),
                 Modal::EditText => text_edit::show(ui, state),
                 Modal::ImageEdit => image_edit::show(ui, state),
+                Modal::Attachments => attachments::show(ui, state),
                 Modal::Tools => tools::show(ui, state),
                 Modal::Import => import::show(ui, state),
                 Modal::Office => office::show(ui, state),

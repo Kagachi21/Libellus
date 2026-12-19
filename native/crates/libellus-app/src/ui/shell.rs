@@ -129,6 +129,7 @@ fn toolbar(ctx: &egui::Context, state: &mut AppState) {
                     CommandId::SelectText,
                     CommandId::EditText,
                     CommandId::EditImage,
+                    CommandId::Attachments,
                     CommandId::Search,
                     CommandId::Assistant,
                     CommandId::Annotate,

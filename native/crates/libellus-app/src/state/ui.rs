@@ -613,6 +613,41 @@ impl ImageEditForm {
     }
 }
 
+/// Fields for the portfolio attachments dialog (FR-63).
+///
+/// `items` is what the open file already carries; additions are staged for the
+/// next Save. Extraction writes the decoded bytes straight to a chosen path.
+#[derive(Debug, Clone)]
+pub struct AttachmentForm {
+    pub items: Vec<libellus_core::AttachmentInfo>,
+    pub selected: Option<usize>,
+    /// Attachment name used for extraction, filled from the selected row.
+    pub name: String,
+    /// Destination path for the extracted bytes.
+    pub extract_path: String,
+    /// File to attach on the next Save.
+    pub add_path: String,
+    /// Attachment name for the added file; follows the file name until edited.
+    pub add_name: String,
+    pub add_name_edited: bool,
+    pub notice: Option<String>,
+}
+
+impl AttachmentForm {
+    pub fn new() -> Self {
+        Self {
+            items: Vec::new(),
+            selected: None,
+            name: String::new(),
+            extract_path: String::new(),
+            add_path: String::new(),
+            add_name: String::new(),
+            add_name_edited: false,
+            notice: None,
+        }
+    }
+}
+
 /// Fields for the screen-capture dialog.
 ///
 /// Capture writes a scratch PNG through the core platform module; the output
@@ -1019,6 +1054,8 @@ pub enum Modal {
     /// Image edit: replace, crop, rotate, resize or set opacity on one placed
     /// image. Staged for the next Save.
     ImageEdit,
+    /// Portfolio attachments: add, list and extract `/Names /EmbeddedFiles`.
+    Attachments,
     /// Merge, split, compress, metadata and sanitise. Unlike Overlay these
     /// tools write a new file when their Run button is pressed.
     Tools,
@@ -1225,6 +1262,8 @@ pub struct UiState {
     pub text_edit: TextEditForm,
     /// Image edit dialog's page, inventory and fields.
     pub image_edit: ImageEditForm,
+    /// Portfolio attachments dialog's list, fields and notice.
+    pub attachments: AttachmentForm,
     /// The one Tools dialog's fields, kept between tool switches so a path typed
     /// for a merge is still there after checking a split range.
     pub tools: ToolsForm,
@@ -1304,6 +1343,7 @@ impl UiState {
             overlay: OverlayForm::new(),
             text_edit: TextEditForm::new(),
             image_edit: ImageEditForm::new(),
+            attachments: AttachmentForm::new(),
             tools: ToolsForm::new(),
             insert_pages: InsertPagesForm::new(),
             protect: ProtectForm::new(),

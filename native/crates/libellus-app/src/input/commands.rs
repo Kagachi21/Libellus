@@ -62,6 +62,7 @@ pub enum CommandId {
     Overlay,
     EditText,
     EditImage,
+    Attachments,
     Comments,
     ZoomIn,
     ZoomOut,
@@ -92,7 +93,7 @@ pub enum CommandId {
 impl CommandId {
     /// Every id, so a test can prove the table is complete.
     #[allow(dead_code)]
-    pub const ALL: [CommandId; 56] = [
+    pub const ALL: [CommandId; 57] = [
         CommandId::Open,
         CommandId::Capture,
         CommandId::Scan,
@@ -124,6 +125,7 @@ impl CommandId {
         CommandId::Overlay,
         CommandId::EditText,
         CommandId::EditImage,
+        CommandId::Attachments,
         CommandId::Comments,
         CommandId::ZoomIn,
         CommandId::ZoomOut,
@@ -411,7 +413,7 @@ impl CommandSpec {
 /// A `static` rather than a `const` so `spec` can return a reference into it: a
 /// `const` array is a value, and borrowing one yields a reference into a temporary
 /// that dies at the end of the expression.
-pub static COMMANDS: [CommandSpec; 56] = [
+pub static COMMANDS: [CommandSpec; 57] = [
     CommandSpec {
         id: CommandId::Open,
         label: "Open file",
@@ -680,6 +682,16 @@ pub static COMMANDS: [CommandSpec; 56] = [
         // An image edit is staged for Save, so a read-only document must not
         // offer it.
         rule: Rule::NeedsEditableDocument,
+        pending: None,
+    },
+    CommandSpec {
+        id: CommandId::Attachments,
+        label: "Attachments",
+        category: Category::Tools,
+        shortcut: None,
+        // Listing and extracting read the open document; additions are staged
+        // for Save, which a read-only document already disables.
+        rule: Rule::NeedsDocument,
         pending: None,
     },
     CommandSpec {
@@ -1008,6 +1020,7 @@ mod tests {
             CommandId::Annotate,
             CommandId::EditText,
             CommandId::EditImage,
+            CommandId::Attachments,
             CommandId::Comments,
             CommandId::Merge,
             CommandId::Split,

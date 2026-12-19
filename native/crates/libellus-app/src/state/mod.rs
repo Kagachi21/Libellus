@@ -158,6 +158,8 @@ pub struct PendingDocumentEdits {
     pub edits: Vec<libellus_core::EditSpec>,
     /// FR-97 image edits staged from the image edit dialog.
     pub image_edits: Vec<libellus_core::ImageEditSpec>,
+    /// FR-63 portfolio attachments staged from the attachments dialog.
+    pub attachments: Vec<libellus_core::Attachment>,
 }
 
 /// Ink width in page points. It is fixed because the Markup dialog offers no
@@ -2117,6 +2119,223 @@ impl AppState {
             + edits.signatures.len()
             + edits.edits.len()
             + edits.image_edits.len()
+            + edits.attachments.len()
+    }
+
+    /// How many attachments are waiting for the next Save.
+    pub fn staged_attachment_count(&self) -> usize {
+        self.pending_edits.attachments.len()
+    }
+
+    /// Drops every staged attachment without touching the document.
+    pub fn clear_staged_attachments(&mut self) {
+        self.pending_edits.attachments.clear();
+    }
+
+    /// Opens the portfolio attachments dialog (FR-63) and lists the file's own.
+    pub fn open_attachments(&mut self, focus: Option<egui::Id>) {
+        self.ui.attachments.notice = None;
+        self.ui.open_modal(Modal::Attachments, focus);
+        let _ = self.refresh_attachments();
+    }
+
+    /// Reads the attachments already stored in the first pinned source.
+    pub fn refresh_attachments(&mut self) -> Result<(), String> {
+        if self.active_tab().is_none() {
+            self.ui.attachments.items.clear();
+            self.ui.attachments.selected = None;
+            let reason = "Open a document first.".to_string();
+            self.ui.attachments.notice = Some(reason.clone());
+            return Err(reason);
+        }
+        let gathered = {
+            let tab = self.active_tab().expect("checked above");
+            match tab.model().sources.first() {
+                None => Err("This document has no source to inspect.".to_string()),
+                Some(source) => Ok((source.key.clone(), tab.model().sources.len() > 1)),
+            }
+        };
+        let (key, mixed) = match gathered {
+            Ok(value) => value,
+            Err(reason) => {
+                self.ui.attachments.items.clear();
+                self.ui.attachments.selected = None;
+                self.ui.attachments.notice = Some(reason.clone());
+                return Err(reason);
+            }
+        };
+        let bytes = match self.sources.read_bytes(&key) {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                let reason = error.user_message();
+                self.ui.attachments.items.clear();
+                self.ui.attachments.selected = None;
+                self.ui.attachments.notice = Some(reason.clone());
+                return Err(reason);
+            }
+        };
+        let ctx = match PdfCtx::from_bytes(&bytes, None) {
+            Ok(ctx) => ctx,
+            Err(error) => {
+                let reason = error.user_message();
+                self.ui.attachments.items.clear();
+                self.ui.attachments.selected = None;
+                self.ui.attachments.notice = Some(reason.clone());
+                return Err(reason);
+            }
+        };
+        let items = libellus_core::import::list_attachments(&ctx.doc);
+        if self
+            .ui
+            .attachments
+            .selected
+            .is_some_and(|index| index >= items.len())
+        {
+            self.ui.attachments.selected = None;
+        }
+        self.ui.attachments.items = items;
+        self.ui.attachments.notice = if mixed {
+            Some(
+                "This document mixes sources. This list names the first source only; staged additions are written on the next Save."
+                    .to_string(),
+            )
+        } else {
+            None
+        };
+        Ok(())
+    }
+
+    /// The file name offered as an attachment name for `path`.
+    pub fn suggest_attachment_name(path: &str) -> String {
+        Path::new(path.trim())
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default()
+    }
+
+    /// Chooses one listed attachment and fills the extraction fields.
+    pub fn select_attachment(&mut self, index: usize) {
+        let Some(item) = self.ui.attachments.items.get(index).cloned() else {
+            return;
+        };
+        self.ui.attachments.selected = Some(index);
+        self.ui.attachments.name = item.name.clone();
+        self.ui.attachments.extract_path = self
+            .tool_default_dir()
+            .join(&item.name)
+            .to_string_lossy()
+            .into_owned();
+        self.ui.attachments.notice = None;
+    }
+
+    /// Stages one file to attach on the next Save.
+    ///
+    /// The bytes are read now so a missing or unreadable file is refused in the
+    /// dialog rather than at Save. A name already in the file or already staged
+    /// is refused: replacing an attachment silently would change a file the
+    /// user attached without saying so.
+    pub fn stage_attachment(&mut self) -> Result<(), String> {
+        let path_text = self.ui.attachments.add_path.trim().to_string();
+        let path = PathBuf::from(&path_text);
+        if path_text.is_empty() {
+            return Err("Type the path of the file to attach.".to_string());
+        }
+        if !path.is_file() {
+            return Err(format!("{} is not a file that can be attached.", path.display()));
+        }
+        let name = if self.ui.attachments.add_name.trim().is_empty() {
+            Self::suggest_attachment_name(&path_text)
+        } else {
+            self.ui.attachments.add_name.trim().to_string()
+        };
+        if name.is_empty() {
+            return Err(format!(
+                "{} has no file name to use as the attachment name.",
+                path.display()
+            ));
+        }
+        if self
+            .ui
+            .attachments
+            .items
+            .iter()
+            .any(|item| item.name == name)
+            || self
+                .pending_edits
+                .attachments
+                .iter()
+                .any(|item| item.name == name)
+        {
+            return Err(format!(
+                "This document already has an attachment named `{name}`."
+            ));
+        }
+        let bytes = fs::read(&path)
+            .map_err(|error| format!("The file could not be read: {error}"))?;
+        let size = bytes.len();
+        self.pending_edits
+            .attachments
+            .push(libellus_core::Attachment { name: name.clone(), bytes });
+        self.ui.attachments.notice =
+            Some(format!("`{name}` ({size} bytes) staged for the next Save."));
+        Ok(())
+    }
+
+    /// Extracts one attachment to the typed destination path.
+    ///
+    /// The bytes are decoded from the pinned source and written through the
+    /// atomic byte writer with `KeepBoth`, so an existing file is never
+    /// overwritten silently and the notice names the path that was actually
+    /// written.
+    pub fn extract_attachment_to(&mut self) -> Result<String, String> {
+        if self.active_tab().is_none() {
+            return Err("Open a document first.".to_string());
+        }
+        let name = self.ui.attachments.name.trim().to_string();
+        if name.is_empty() {
+            return Err("Choose an attachment to extract, or type its exact name.".to_string());
+        }
+        let dest_text = self.ui.attachments.extract_path.trim().to_string();
+        let dest = PathBuf::from(&dest_text);
+        if dest_text.is_empty() {
+            return Err("Type the destination path for the extracted file.".to_string());
+        }
+        if dest.is_dir() {
+            return Err(format!("{} is a folder, not a file path.", dest.display()));
+        }
+        let Some(parent) = dest.parent() else {
+            return Err("Choose a destination inside an existing folder.".to_string());
+        };
+        if !parent.as_os_str().is_empty() && !parent.is_dir() {
+            return Err(format!("The folder {} does not exist.", parent.display()));
+        }
+        let key = {
+            let tab = self.active_tab().expect("checked above");
+            let Some(source) = tab.model().sources.first() else {
+                return Err("This document has no source to read.".to_string());
+            };
+            source.key.clone()
+        };
+        let bytes = self
+            .sources
+            .read_bytes(&key)
+            .map_err(|error| error.user_message())?;
+        let ctx = PdfCtx::from_bytes(&bytes, None).map_err(|error| error.user_message())?;
+        let extracted = libellus_core::import::extract_attachment(&ctx.doc, &name)
+            .map_err(|error| error.user_message())?;
+        let written = libellus_core::pdf::atomic::write(
+            &dest,
+            &extracted,
+            CollisionPolicy::KeepBoth,
+        )
+        .map_err(|error| error.user_message())?
+        .ok_or_else(|| "No output path was resolved for the extracted attachment.".to_string())?;
+        let path = written.path.to_string_lossy().into_owned();
+        self.ui.attachments.notice = Some(format!(
+            "Extracted `{name}` ({} bytes) to {path}.",
+            extracted.len()
+        ));
+        Ok(path)
     }
 
     /// How many direct text replacements are waiting for the next Save.
@@ -3598,6 +3817,7 @@ impl AppState {
             certificate_signatures: edits.signatures.clone(),
             edits: edits.edits.clone(),
             image_edits: edits.image_edits.clone(),
+            attachments: edits.attachments.clone(),
             ..Materialisation::default()
         }
     }
@@ -4430,6 +4650,7 @@ impl AppState {
             CommandId::Overlay => self.open_overlay(focus),
             CommandId::EditText => self.open_text_edit(focus),
             CommandId::EditImage => self.open_image_edit(focus),
+            CommandId::Attachments => self.open_attachments(focus),
             CommandId::Tools => {
                 let kind = self.ui.tools.kind;
                 self.open_tools(kind, focus);
@@ -6750,5 +6971,140 @@ mod tests {
         state.ui.image_edit.opacity.clear();
         state.ui.image_edit.rotate = "360".to_string();
         assert!(state.stage_image_edit().is_err());
+    }
+
+    #[test]
+    fn the_attachments_command_opens_the_dialog() {
+        let mut state = state_with_a_document();
+        assert_eq!(state.run(CommandId::Attachments, None), CommandOutcome::Ran);
+        assert_eq!(state.ui.modal, Some(Modal::Attachments));
+    }
+
+    #[test]
+    fn a_staged_attachment_is_read_now_and_reaches_the_materialisation() {
+        let dir = std::env::temp_dir().join(format!(
+            "libellus-app-attachments-{}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).expect("temp dir");
+        let notes = dir.join("notes.txt");
+        fs::write(&notes, b"notes for the file").expect("write notes");
+
+        let mut state = state_with_a_document();
+        state.ui.attachments.add_path = notes.to_string_lossy().into_owned();
+        state
+            .ui
+            .attachments
+            .add_name
+            .clone_from(&AppState::suggest_attachment_name(&state.ui.attachments.add_path));
+        assert_eq!(state.ui.attachments.add_name, "notes.txt");
+        state.stage_attachment().expect("stage");
+        assert_eq!(state.staged_attachment_count(), 1);
+        assert_eq!(state.pending_edits.attachments[0].name, "notes.txt");
+        assert_eq!(state.pending_edits.attachments[0].bytes, b"notes for the file");
+
+        // The same name again is refused, whether staged or listed in the file.
+        assert!(state.stage_attachment().is_err());
+        state.ui.attachments.add_name.clear();
+        assert!(state.stage_attachment().is_err(), "derived name is still a duplicate");
+
+        state.ui.attachments.add_path = dir.join("missing.txt").to_string_lossy().into_owned();
+        state.ui.attachments.add_name = "missing.txt".to_string();
+        assert!(state.stage_attachment().is_err(), "a missing file is refused");
+
+        state
+            .queue_save(Path::new("saved.pdf"), CollisionPolicy::Replace, false)
+            .expect("queue save");
+        let commands = state.take_commands();
+        match commands.as_slice() {
+            [Command::Run {
+                job: JobKind::SaveWith { materialisation, .. },
+                ..
+            }] => {
+                assert_eq!(materialisation.attachments.len(), 1);
+                assert_eq!(materialisation.attachments[0].name, "notes.txt");
+            }
+            other => panic!("expected one save command, got {}", other.len()),
+        }
+
+        state.clear_staged_attachments();
+        assert_eq!(state.staged_attachment_count(), 0);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn attachments_are_listed_and_extracted_from_the_pinned_source() {
+        let dir = std::env::temp_dir().join(format!(
+            "libellus-app-attachments-list-{}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).expect("temp dir");
+        let cache = dir.join("cache");
+        let base = dir.join("base.pdf");
+        libellus_core::import::blank_pdf(
+            &libellus_core::import::BlankSpec {
+                pages: 1,
+                size: libellus_core::import::A4,
+            },
+            &base,
+            CollisionPolicy::Replace,
+            &cache,
+        )
+        .expect("blank pdf");
+
+        let mut store = SourceStore::new(cache.join("store"));
+        let opened = store.open(&base).expect("pin base");
+        let source = store.source_ref(&opened.key, 1, "1.7").expect("source ref");
+        let model = identity(&[source]);
+        let materialisation = Materialisation {
+            attachments: vec![libellus_core::Attachment {
+                name: "notes.txt".to_string(),
+                bytes: b"attached bytes".to_vec(),
+            }],
+            ..Materialisation::default()
+        };
+        let with_att = dir.join("with.pdf");
+        let written = libellus_core::pdf::save::write_document(
+            &model,
+            &mut store,
+            &with_att,
+            CollisionPolicy::Replace,
+            &CancelToken::default(),
+            &mut |_| {},
+            &materialisation,
+        )
+        .expect("write with attachment");
+        assert!(written.is_some());
+
+        let mut state = AppState::new(Settings::default());
+        let opened = state.sources.open(&with_att).expect("pin with-att");
+        state.tabs.open(identity(&[SourceRef::new(
+            opened.key,
+            with_att.clone(),
+            1,
+        )]));
+
+        state.open_attachments(None);
+        assert_eq!(state.ui.attachments.items.len(), 1);
+        assert_eq!(state.ui.attachments.items[0].name, "notes.txt");
+        assert_eq!(state.ui.attachments.items[0].size, 14);
+        assert!(state.ui.attachments.items[0].readable);
+
+        state.select_attachment(0);
+        assert_eq!(state.ui.attachments.name, "notes.txt");
+        let dest = dir.join("out-notes.txt");
+        state.ui.attachments.extract_path = dest.to_string_lossy().into_owned();
+        let first = state.extract_attachment_to().expect("extract");
+        assert_eq!(PathBuf::from(&first), dest);
+        assert_eq!(fs::read(&dest).expect("read extracted"), b"attached bytes");
+
+        // KeepBoth never overwrites the first extracted copy.
+        let second = state.extract_attachment_to().expect("second extract");
+        assert_ne!(PathBuf::from(&second), dest);
+        assert_eq!(fs::read(&second).expect("read second"), b"attached bytes");
+
+        state.ui.attachments.name = "absent.txt".to_string();
+        assert!(state.extract_attachment_to().is_err());
+        let _ = fs::remove_dir_all(&dir);
     }
 }
