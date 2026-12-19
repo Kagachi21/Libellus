@@ -156,6 +156,8 @@ pub struct PendingDocumentEdits {
     pub signatures: Vec<libellus_core::SignatureSpec>,
     /// FR-93/FR-94 direct text replacements staged from the text edit dialog.
     pub edits: Vec<libellus_core::EditSpec>,
+    /// FR-97 image edits staged from the image edit dialog.
+    pub image_edits: Vec<libellus_core::ImageEditSpec>,
 }
 
 /// Ink width in page points. It is fixed because the Markup dialog offers no
@@ -2114,6 +2116,7 @@ impl AppState {
             + edits.image_redactions.len()
             + edits.signatures.len()
             + edits.edits.len()
+            + edits.image_edits.len()
     }
 
     /// How many direct text replacements are waiting for the next Save.
@@ -2121,9 +2124,244 @@ impl AppState {
         self.pending_edits.edits.len()
     }
 
+    /// How many image edits are waiting for the next Save.
+    pub fn staged_image_edit_count(&self) -> usize {
+        self.pending_edits.image_edits.len()
+    }
+
     /// Drops every staged text replacement without touching the document.
     pub fn clear_staged_text_edits(&mut self) {
         self.pending_edits.edits.clear();
+    }
+
+    /// Drops every staged image edit without touching the document.
+    pub fn clear_staged_image_edits(&mut self) {
+        self.pending_edits.image_edits.clear();
+    }
+
+    /// Opens the image edit dialog (FR-97) and reads page 1's image inventory.
+    pub fn open_image_edit(&mut self, focus: Option<egui::Id>) {
+        self.ui.image_edit.notice = None;
+        self.ui.open_modal(Modal::ImageEdit, focus);
+        let _ = self.refresh_image_edit();
+    }
+
+    /// Reads the image XObjects on the typed output page.
+    ///
+    /// The inventory comes from the first pinned source through core's one
+    /// `image_inventory` scan. A multi-source plan cannot be inspected by
+    /// opening one source; the dialog states that limit and staged edits still
+    /// name output pages.
+    pub fn refresh_image_edit(&mut self) -> Result<(), String> {
+        if self.active_tab().is_none() {
+            self.ui.image_edit.images.clear();
+            self.ui.image_edit.selected = None;
+            let reason = "Open a document first.".to_string();
+            self.ui.image_edit.notice = Some(reason.clone());
+            return Err(reason);
+        }
+        let page_number = match self.ui.image_edit.page.trim().parse::<u32>() {
+            Ok(value) if value >= 1 => value,
+            _ => {
+                self.ui.image_edit.images.clear();
+                self.ui.image_edit.selected = None;
+                let reason = "Page must be a whole number starting at 1.".to_string();
+                self.ui.image_edit.notice = Some(reason.clone());
+                return Err(reason);
+            }
+        };
+        let gathered = {
+            let tab = self.active_tab().expect("checked above");
+            let page_count = tab.model().page_count() as u32;
+            match tab.model().sources.first() {
+                None => Err("This document has no source to inspect.".to_string()),
+                Some(source) if page_number > page_count => Err(format!(
+                    "Page {page_number} does not exist; this document has {page_count} page(s)."
+                )),
+                Some(source) => Ok((source.key.clone(), tab.model().sources.len() > 1)),
+            }
+        };
+        let (key, mixed) = match gathered {
+            Ok(value) => value,
+            Err(reason) => {
+                self.ui.image_edit.images.clear();
+                self.ui.image_edit.selected = None;
+                self.ui.image_edit.notice = Some(reason.clone());
+                return Err(reason);
+            }
+        };
+        let bytes = match self.sources.read_bytes(&key) {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                let reason = error.user_message();
+                self.ui.image_edit.images.clear();
+                self.ui.image_edit.selected = None;
+                self.ui.image_edit.notice = Some(reason.clone());
+                return Err(reason);
+            }
+        };
+        let ctx = match PdfCtx::from_bytes(&bytes, None) {
+            Ok(ctx) => ctx,
+            Err(error) => {
+                let reason = error.user_message();
+                self.ui.image_edit.images.clear();
+                self.ui.image_edit.selected = None;
+                self.ui.image_edit.notice = Some(reason.clone());
+                return Err(reason);
+            }
+        };
+        let mut items = libellus_core::image_inventory(&ctx.doc, &ctx.pages);
+        items.retain(|item| item.page == page_number);
+        self.ui.image_edit.images = items;
+        self.ui.image_edit.selected = None;
+        self.ui.image_edit.notice = if mixed {
+            Some(
+                "This document mixes sources. This list names the first source only; staged edits use output page numbers."
+                    .to_string(),
+            )
+        } else if self.ui.image_edit.images.is_empty() {
+            Some("No image XObjects were found on this page.".to_string())
+        } else {
+            None
+        };
+        Ok(())
+    }
+
+    /// Chooses one listed image and fills its resource name.
+    pub fn select_image_edit(&mut self, index: usize) {
+        let Some(item) = self.ui.image_edit.images.get(index).cloned() else {
+            return;
+        };
+        self.ui.image_edit.selected = Some(index);
+        self.ui.image_edit.name = item.name;
+        self.ui.image_edit.notice = None;
+    }
+
+    /// Stages one image edit for the next Save.
+    ///
+    /// Every field is parsed here and at least one operation is required. A
+    /// replacement file is decoded once to refuse a bad image before it is
+    /// staged; a refusal leaves the staged list untouched.
+    pub fn stage_image_edit(&mut self) -> Result<(), String> {
+        let Some(tab) = self.active_tab() else {
+            return Err("Open a document first.".to_string());
+        };
+        let page_count = tab.model().page_count();
+        let page_number = self
+            .ui
+            .image_edit
+            .page
+            .trim()
+            .parse::<u32>()
+            .ok()
+            .filter(|value| *value >= 1)
+            .ok_or_else(|| "Page must be a whole number starting at 1.".to_string())?;
+        if page_number as usize > page_count {
+            return Err(format!(
+                "Page {page_number} does not exist; this document has {page_count} page(s)."
+            ));
+        }
+        let name = self
+            .ui
+            .image_edit
+            .name
+            .trim()
+            .trim_start_matches('/')
+            .to_string();
+        if name.is_empty() {
+            return Err(
+                "Type the image resource name, or load the page and choose one.".to_string(),
+            );
+        }
+
+        let replace = match self.ui.image_edit.replace_path.trim() {
+            "" => None,
+            text => {
+                let path = PathBuf::from(text);
+                if !path.is_file() {
+                    return Err(format!(
+                        "{} is not an image file. Supply a PNG or JPEG file.",
+                        path.display()
+                    ));
+                }
+                let bytes = fs::read(&path)
+                    .map_err(|error| format!("The image could not be read: {error}"))?;
+                InputImage::from_bytes(bytes.clone())
+                    .map_err(|error| error.user_message())?;
+                Some(bytes)
+            }
+        };
+        let crop = match self.ui.image_edit.crop.trim() {
+            "" => None,
+            text => Some(parse_quad(text, "Crop")?),
+        };
+        let rotate = match self.ui.image_edit.rotate.trim() {
+            "" => None,
+            text => {
+                let degrees = text
+                    .parse::<i32>()
+                    .map_err(|_| "Rotation must be a whole number of degrees.".to_string())?;
+                if degrees % 90 != 0 {
+                    return Err("Rotation must be a multiple of 90 degrees.".to_string());
+                }
+                if degrees % 360 == 0 {
+                    None
+                } else {
+                    Some(degrees)
+                }
+            }
+        };
+        let resize = match self.ui.image_edit.resize.trim() {
+            "" => None,
+            text => {
+                let [width, height] = parse_pair(text, "Resize")?;
+                if width <= 0.0 || height <= 0.0 {
+                    return Err(
+                        "Resize needs a positive width and height in points.".to_string(),
+                    );
+                }
+                Some([width, height])
+            }
+        };
+        let opacity = match self.ui.image_edit.opacity.trim() {
+            "" => None,
+            text => {
+                let percent = text
+                    .parse::<f64>()
+                    .map_err(|_| "Opacity must be a number from 0 to 100.".to_string())?;
+                if !percent.is_finite() || !(0.0..=100.0).contains(&percent) {
+                    return Err("Opacity must be a number from 0 to 100.".to_string());
+                }
+                Some(percent / 100.0)
+            }
+        };
+        if replace.is_none()
+            && crop.is_none()
+            && rotate.is_none()
+            && resize.is_none()
+            && opacity.is_none()
+        {
+            return Err(
+                "Give at least one operation: replace, crop, rotate, resize or opacity."
+                    .to_string(),
+            );
+        }
+
+        let spec = libellus_core::ImageEditSpec {
+            page: page_number,
+            name,
+            replace,
+            crop,
+            rotate,
+            resize,
+            opacity,
+        };
+        self.pending_edits.image_edits.push(spec);
+        self.ui.image_edit.notice = Some(
+            "Image edit staged for the next Save. The image is not changed until then."
+                .to_string(),
+        );
+        Ok(())
     }
 
     fn export_destination(&self, format: ExportFormat) -> String {
@@ -3359,6 +3597,7 @@ impl AppState {
             image_redactions: edits.image_redactions.clone(),
             certificate_signatures: edits.signatures.clone(),
             edits: edits.edits.clone(),
+            image_edits: edits.image_edits.clone(),
             ..Materialisation::default()
         }
     }
@@ -4190,6 +4429,7 @@ impl AppState {
             CommandId::Annotate => self.open_annotate(focus),
             CommandId::Overlay => self.open_overlay(focus),
             CommandId::EditText => self.open_text_edit(focus),
+            CommandId::EditImage => self.open_image_edit(focus),
             CommandId::Tools => {
                 let kind = self.ui.tools.kind;
                 self.open_tools(kind, focus);
@@ -4443,6 +4683,53 @@ fn tools_rect(fields: &[String; 4]) -> Result<PdfRect, String> {
         return Err("A rectangle needs llx <= urx and lly <= ury.".to_string());
     }
     Ok(rect)
+}
+
+/// Parses `width,height` for the image edit dialog.
+fn parse_pair(text: &str, label: &str) -> Result<[f64; 2], String> {
+    let parts: Vec<&str> = text.split(',').map(str::trim).collect();
+    if parts.len() != 2 {
+        return Err(format!("{label} needs two comma-separated numbers: width,height."));
+    }
+    let mut values = [0.0f64; 2];
+    for (index, part) in parts.iter().enumerate() {
+        let value = part
+            .parse::<f64>()
+            .map_err(|_| format!("{label} value {} must be a number.", index + 1))?;
+        if !value.is_finite() {
+            return Err(format!("{label} value {} must be finite.", index + 1));
+        }
+        values[index] = value;
+    }
+    Ok(values)
+}
+
+/// Parses `left,top,right,bottom` for an image crop, in image pixels.
+fn parse_quad(text: &str, label: &str) -> Result<[f64; 4], String> {
+    let parts: Vec<&str> = text.split(',').map(str::trim).collect();
+    if parts.len() != 4 {
+        return Err(format!(
+            "{label} needs four comma-separated numbers: left,top,right,bottom."
+        ));
+    }
+    let mut values = [0.0f64; 4];
+    for (index, part) in parts.iter().enumerate() {
+        let value = part
+            .parse::<f64>()
+            .map_err(|_| format!("{label} value {} must be a number.", index + 1))?;
+        if !value.is_finite() {
+            return Err(format!("{label} value {} must be finite.", index + 1));
+        }
+        values[index] = value;
+    }
+    let [left, top, right, bottom] = values;
+    if left < 0.0 || top < 0.0 || right <= left || bottom <= top {
+        return Err(
+            "Crop needs left >= 0, top >= 0, right > left and bottom > top in image pixels."
+                .to_string(),
+        );
+    }
+    Ok(values)
 }
 
 /// Flattens the read-only outline tree into indented lines for the dialog.
@@ -6337,5 +6624,131 @@ mod tests {
 
         state.clear_staged_text_edits();
         assert_eq!(state.staged_text_edit_count(), 0);
+    }
+
+    /// A valid 1×1 RGBA PNG: the smallest image `InputImage::from_bytes` decodes.
+    const ONE_PIXEL_PNG: [u8; 70] = [
+        137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 1, 0, 0, 0, 1, 8,
+        6, 0, 0, 0, 31, 21, 196, 137, 0, 0, 0, 13, 73, 68, 65, 84, 120, 218, 99, 100, 96, 248,
+        95, 15, 0, 2, 135, 1, 128, 235, 71, 186, 146, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96,
+        130,
+    ];
+
+    #[test]
+    fn a_staged_image_edit_carries_every_operation_and_reaches_the_materialisation() {
+        let mut state = state_with_a_document();
+        assert_eq!(state.run(CommandId::EditImage, None), CommandOutcome::Ran);
+        assert_eq!(state.ui.modal, Some(Modal::ImageEdit));
+
+        state.ui.image_edit.page = "1".to_string();
+        state.ui.image_edit.name = "Im0".to_string();
+        state.ui.image_edit.crop = "0,0,50,40".to_string();
+        state.ui.image_edit.rotate = "90".to_string();
+        state.ui.image_edit.resize = "200,100".to_string();
+        state.ui.image_edit.opacity = "40".to_string();
+        state.stage_image_edit().expect("stage");
+        assert_eq!(state.staged_image_edit_count(), 1);
+
+        let spec = &state.pending_edits.image_edits[0];
+        assert_eq!(spec.page, 1);
+        assert_eq!(spec.name, "Im0");
+        assert_eq!(spec.crop, Some([0.0, 0.0, 50.0, 40.0]));
+        assert_eq!(spec.rotate, Some(90));
+        assert_eq!(spec.resize, Some([200.0, 100.0]));
+        assert_eq!(spec.opacity, Some(0.4));
+        assert!(spec.replace.is_none());
+
+        state
+            .queue_save(Path::new("saved.pdf"), CollisionPolicy::Replace, false)
+            .expect("queue save");
+        let commands = state.take_commands();
+        match commands.as_slice() {
+            [Command::Run {
+                job: JobKind::SaveWith { materialisation, .. },
+                ..
+            }] => {
+                assert_eq!(materialisation.image_edits.len(), 1);
+                assert_eq!(materialisation.image_edits[0].name, "Im0");
+            }
+            other => panic!("expected one save command, got {}", other.len()),
+        }
+    }
+
+    #[test]
+    fn a_replaced_image_is_validated_before_it_is_staged() {
+        let dir = std::env::temp_dir().join(format!(
+            "libellus-app-image-edit-{}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).expect("temp dir");
+        let png = dir.join("one.png");
+        fs::write(&png, ONE_PIXEL_PNG).expect("write png");
+        let junk = dir.join("junk.png");
+        fs::write(&junk, b"not an image").expect("write junk");
+
+        let mut state = state_with_a_document();
+        state.ui.image_edit.name = "Im0".to_string();
+        state.ui.image_edit.replace_path = png.to_string_lossy().into_owned();
+        state.stage_image_edit().expect("a valid PNG stages");
+        assert_eq!(
+            state.pending_edits.image_edits[0].replace.as_ref().map(Vec::len),
+            Some(ONE_PIXEL_PNG.len())
+        );
+
+        state.ui.image_edit.replace_path = junk.to_string_lossy().into_owned();
+        assert!(state.stage_image_edit().is_err(), "junk bytes are refused");
+
+        state.ui.image_edit.replace_path = dir.join("missing.png").to_string_lossy().into_owned();
+        assert!(state.stage_image_edit().is_err(), "a missing file is refused");
+
+        let _ = fs::remove_dir_all(&dir);
+        assert_eq!(state.staged_image_edit_count(), 1);
+    }
+
+    #[test]
+    fn a_bad_image_edit_is_refused_before_it_is_staged() {
+        let mut state = state_with_a_document();
+        state.open_image_edit(None);
+        assert_eq!(state.ui.modal, Some(Modal::ImageEdit));
+
+        // No resource name yet.
+        state.ui.image_edit.opacity = "50".to_string();
+        assert!(state.stage_image_edit().is_err());
+        state.ui.image_edit.name = "Im0".to_string();
+
+        // A name with no operation.
+        state.ui.image_edit.opacity.clear();
+        assert!(state.stage_image_edit().is_err());
+
+        state.ui.image_edit.rotate = "45".to_string();
+        assert!(state.stage_image_edit().is_err());
+        state.ui.image_edit.rotate.clear();
+
+        state.ui.image_edit.resize = "0,10".to_string();
+        assert!(state.stage_image_edit().is_err());
+        state.ui.image_edit.resize.clear();
+
+        state.ui.image_edit.crop = "10,0,5,10".to_string();
+        assert!(state.stage_image_edit().is_err());
+        state.ui.image_edit.crop.clear();
+
+        state.ui.image_edit.opacity = "150".to_string();
+        assert!(state.stage_image_edit().is_err());
+        state.ui.image_edit.opacity.clear();
+
+        state.ui.image_edit.page = "9".to_string();
+        state.ui.image_edit.opacity = "50".to_string();
+        assert!(state.stage_image_edit().is_err());
+        state.ui.image_edit.page = "1".to_string();
+
+        assert_eq!(state.staged_image_edit_count(), 0, "no refusal staged anything");
+        state.stage_image_edit().expect("the corrected edit stages");
+        assert_eq!(state.staged_image_edit_count(), 1);
+
+        // Zero degrees is not a rotation and does not satisfy "at least one operation".
+        state.clear_staged_image_edits();
+        state.ui.image_edit.opacity.clear();
+        state.ui.image_edit.rotate = "360".to_string();
+        assert!(state.stage_image_edit().is_err());
     }
 }

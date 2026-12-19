@@ -570,6 +570,49 @@ impl TextEditForm {
     }
 }
 
+/// Fields for the image edit dialog (FR-97).
+///
+/// `images` is the core inventory for the typed output page, read from the
+/// first pinned source. Choosing a row fills the resource name; the remaining
+/// fields are optional and at least one operation is required to stage.
+#[derive(Debug, Clone)]
+pub struct ImageEditForm {
+    /// Output page number, 1-based.
+    pub page: String,
+    pub images: Vec<libellus_core::ImageInfo>,
+    pub selected: Option<usize>,
+    /// Resource name in the page's `/Resources /XObject`, without its slash.
+    pub name: String,
+    /// PNG or JPEG file that replaces the image object under the same id.
+    pub replace_path: String,
+    /// `left,top,right,bottom` in image pixels, top measured from the top.
+    pub crop: String,
+    /// Clockwise degrees, a multiple of 90. Empty or 0 means no rotation.
+    pub rotate: String,
+    /// `width,height` in points.
+    pub resize: String,
+    /// Percent 0..=100, written as a `0..=1` fraction.
+    pub opacity: String,
+    pub notice: Option<String>,
+}
+
+impl ImageEditForm {
+    pub fn new() -> Self {
+        Self {
+            page: "1".to_string(),
+            images: Vec::new(),
+            selected: None,
+            name: String::new(),
+            replace_path: String::new(),
+            crop: String::new(),
+            rotate: String::new(),
+            resize: String::new(),
+            opacity: String::new(),
+            notice: None,
+        }
+    }
+}
+
 /// Fields for the screen-capture dialog.
 ///
 /// Capture writes a scratch PNG through the core platform module; the output
@@ -973,6 +1016,9 @@ pub enum Modal {
     /// Direct text edit: replace one paragraph block's words, face, size,
     /// colour and alignment. Staged for the next Save.
     EditText,
+    /// Image edit: replace, crop, rotate, resize or set opacity on one placed
+    /// image. Staged for the next Save.
+    ImageEdit,
     /// Merge, split, compress, metadata and sanitise. Unlike Overlay these
     /// tools write a new file when their Run button is pressed.
     Tools,
@@ -1177,6 +1223,8 @@ pub struct UiState {
     pub overlay: OverlayForm,
     /// Direct text edit dialog's page, blocks and fields.
     pub text_edit: TextEditForm,
+    /// Image edit dialog's page, inventory and fields.
+    pub image_edit: ImageEditForm,
     /// The one Tools dialog's fields, kept between tool switches so a path typed
     /// for a merge is still there after checking a split range.
     pub tools: ToolsForm,
@@ -1255,6 +1303,7 @@ impl UiState {
             mark_capture: MarkCapture::default(),
             overlay: OverlayForm::new(),
             text_edit: TextEditForm::new(),
+            image_edit: ImageEditForm::new(),
             tools: ToolsForm::new(),
             insert_pages: InsertPagesForm::new(),
             protect: ProtectForm::new(),

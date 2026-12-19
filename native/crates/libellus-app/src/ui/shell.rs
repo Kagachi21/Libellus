@@ -128,6 +128,7 @@ fn toolbar(ctx: &egui::Context, state: &mut AppState) {
                     CommandId::RotateViewClockwise,
                     CommandId::SelectText,
                     CommandId::EditText,
+                    CommandId::EditImage,
                     CommandId::Search,
                     CommandId::Assistant,
                     CommandId::Annotate,

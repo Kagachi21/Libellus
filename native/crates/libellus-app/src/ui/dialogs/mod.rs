@@ -28,6 +28,7 @@ pub mod compare;
 pub mod convert;
 pub mod crop;
 pub mod document_tools;
+pub mod image_edit;
 pub mod import;
 pub mod insert_pages;
 pub mod new_doc;
@@ -95,6 +96,10 @@ pub fn show(ctx: &egui::Context, state: &mut AppState) {
         Modal::EditText => (
             "Edit text",
             "Pick a paragraph block and replace its text, font, size, colour or alignment. Staged for the next Save.",
+        ),
+        Modal::ImageEdit => (
+            "Edit image",
+            "Pick an image on the page and replace, crop, rotate, resize or fade it. Staged for the next Save.",
         ),
         Modal::Tools => (
             "Tools",
@@ -178,6 +183,7 @@ pub fn show(ctx: &egui::Context, state: &mut AppState) {
                 Modal::Annotate => annotate::show(ui, state),
                 Modal::Overlay => overlay::show(ui, state),
                 Modal::EditText => text_edit::show(ui, state),
+                Modal::ImageEdit => image_edit::show(ui, state),
                 Modal::Tools => tools::show(ui, state),
                 Modal::Import => import::show(ui, state),
                 Modal::Office => office::show(ui, state),
