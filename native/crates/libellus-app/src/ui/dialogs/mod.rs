@@ -31,6 +31,7 @@ pub mod document_tools;
 pub mod import;
 pub mod insert_pages;
 pub mod new_doc;
+pub mod notifications;
 pub mod office;
 pub mod open;
 pub mod password;
@@ -102,6 +103,10 @@ pub fn show(ctx: &egui::Context, state: &mut AppState) {
             "Office to PDF",
             "DOCX, XLSX and PPTX through a converter binary you name. No converter is bundled and nothing is downloaded.",
         ),
+        Modal::Notifications => (
+            "Notifications",
+            "Job results, refusals and messages from this session. Newest first; kept in memory only.",
+        ),
         Modal::Scan => (
             "Scan a page",
             "The scanner API belongs to the operating system. One page becomes a PNG and then one PDF page.",
@@ -170,6 +175,7 @@ pub fn show(ctx: &egui::Context, state: &mut AppState) {
                 Modal::Tools => tools::show(ui, state),
                 Modal::Import => import::show(ui, state),
                 Modal::Office => office::show(ui, state),
+                Modal::Notifications => notifications::show(ui, state),
                 Modal::Scan => scan::show(ui, state),
                 Modal::Export => convert::show(ui, state),
                 Modal::Print => print::show(ui, state),

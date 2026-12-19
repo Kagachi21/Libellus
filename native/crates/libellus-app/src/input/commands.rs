@@ -84,12 +84,13 @@ pub enum CommandId {
     Palette,
     Shortcuts,
     Settings,
+    Notifications,
 }
 
 impl CommandId {
     /// Every id, so a test can prove the table is complete.
     #[allow(dead_code)]
-    pub const ALL: [CommandId; 53] = [
+    pub const ALL: [CommandId; 54] = [
         CommandId::Open,
         CommandId::Capture,
         CommandId::Scan,
@@ -143,6 +144,7 @@ impl CommandId {
         CommandId::Palette,
         CommandId::Shortcuts,
         CommandId::Settings,
+        CommandId::Notifications,
     ];
 }
 
@@ -405,7 +407,7 @@ impl CommandSpec {
 /// A `static` rather than a `const` so `spec` can return a reference into it: a
 /// `const` array is a value, and borrowing one yields a reference into a temporary
 /// that dies at the end of the expression.
-pub static COMMANDS: [CommandSpec; 53] = [
+pub static COMMANDS: [CommandSpec; 54] = [
     CommandSpec {
         id: CommandId::Open,
         label: "Open file",
@@ -852,6 +854,14 @@ pub static COMMANDS: [CommandSpec; 53] = [
         pending: None,
     },
     CommandSpec {
+        id: CommandId::Notifications,
+        label: "Notifications",
+        category: Category::App,
+        shortcut: None,
+        rule: Rule::Always,
+        pending: None,
+    },
+    CommandSpec {
         id: CommandId::Settings,
         label: "Settings",
         category: Category::App,
@@ -986,6 +996,7 @@ mod tests {
             CommandId::Palette,
             CommandId::Shortcuts,
             CommandId::Settings,
+            CommandId::Notifications,
             CommandId::Quit,
         ] {
             assert!(

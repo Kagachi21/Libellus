@@ -58,6 +58,7 @@ use libellus_core::{
 
 use crate::format;
 use crate::input::commands::{self, Availability, CommandContext, CommandId};
+use crate::state::notifications::{NoticeKind, NotificationCenter};
 use crate::state::prefs::Settings;
 use crate::state::ui::{
     AssistantOperation, DocumentToolsSection, FindHit, MarkCapture, MarkKind, Modal, Mode,
@@ -66,6 +67,7 @@ use crate::state::ui::{
 use crate::ui::dialogs::crop;
 use crate::ui::tabs::{StagedMarks, Tab, TabId, Tabs};
 
+pub mod notifications;
 pub mod prefs;
 pub mod ui;
 
@@ -538,10 +540,32 @@ impl AppState {
         };
     }
 
+    /// Records a notification and makes it the current status line.
+    ///
+    /// The one writer for both: the bell's list and the status line cannot
+    /// disagree because every message goes through here. A refusal is `Info`,
+    /// a finished job is `Success`, a failure is `Error`.
+    pub fn notify(&mut self, kind: NoticeKind, message: impl Into<String>) {
+        let message = message.into();
+        if message.trim().is_empty() {
+            return;
+        }
+        self.ui
+            .notifications
+            .push(kind, message.clone(), crate::format::now_ms());
+        self.ui.notice = Some(message);
+    }
+
+    /// Opens the notification centre and marks every entry read.
+    pub fn open_notifications(&mut self, focus: Option<egui::Id>) {
+        self.ui.notifications.mark_all_read();
+        self.ui.open_modal(Modal::Notifications, focus);
+    }
+
     /// Opens a recent file, or reports why it cannot be opened.
     pub fn open_path(&mut self, path: &Path) {
         if let Err(notice) = self.queue_open(path) {
-            self.ui.notice = Some(notice.clone());
+            self.notify(NoticeKind::Error, notice.clone());
             self.ui.studio.toast = Some(notice);
         }
     }
@@ -2304,7 +2328,7 @@ impl AppState {
     /// Opens the Protect dialog, seeding the output path when it is empty.
     pub fn open_protect(&mut self, focus: Option<egui::Id>) {
         if self.tabs.is_empty() {
-            self.ui.notice = Some("Open a document first.".to_string());
+            self.notify(NoticeKind::Info, "Open a document first.");
             return;
         }
         if self.ui.protect.output.trim().is_empty() {
@@ -2845,7 +2869,7 @@ impl AppState {
                 geometry,
             }],
         )?;
-        self.ui.notice = Some("Markup staged. Save writes the markup.".to_string());
+        self.notify(NoticeKind::Info, "Markup staged. Save writes the markup.");
         Ok(())
     }
 
@@ -3273,11 +3297,11 @@ impl AppState {
                             };
                             self.ui.open_modal(Modal::Password, None);
                         }
-                        None => self.ui.notice = Some(message),
+                        None => self.notify(NoticeKind::Error, message),
                     }
                 } else {
                     self.pending_open = None;
-                    self.ui.notice = Some(message);
+                    self.notify(NoticeKind::Error, message);
                 }
             }
             Event::TextExtracted {
@@ -3299,8 +3323,9 @@ impl AppState {
                     }
                 }
                 if !applied {
-                    self.ui.notice = Some(
-                        "Text from an older page arrived after the page changed.".to_string(),
+                    self.notify(
+                        NoticeKind::Info,
+                        "Text from an older page arrived after the page changed.",
                     );
                 }
             }
@@ -3459,7 +3484,14 @@ impl AppState {
                     // dialog would otherwise sit empty behind the status bar.
                     self.ui.compare.notice = if ok { None } else { notice.clone() };
                 }
-                self.ui.notice = notice;
+                if let Some(message) = notice {
+                    let kind = if ok {
+                        NoticeKind::Success
+                    } else {
+                        NoticeKind::Error
+                    };
+                    self.notify(kind, message);
+                }
             }
             _ => {}
         }
@@ -3485,8 +3517,9 @@ impl AppState {
             }
         }
         if self.pending_open.as_deref() != Some(path.as_path()) {
-            self.ui.notice = Some(
-                "A document finished opening after the open was replaced.".to_string(),
+            self.notify(
+                NoticeKind::Info,
+                "A document finished opening after the open was replaced.",
             );
             return;
         }
@@ -3500,13 +3533,14 @@ impl AppState {
         let opened = match self.sources.open(&path) {
             Ok(opened) => opened,
             Err(error) => {
-                self.ui.notice = Some(error.user_message());
+                self.notify(NoticeKind::Error, error.user_message());
                 return;
             }
         };
         if opened.key != key {
-            self.ui.notice = Some(
-                "The file changed identity while it was opening. Reopen it to be safe.".to_string(),
+            self.notify(
+                NoticeKind::Error,
+                "The file changed identity while it was opening. Reopen it to be safe.",
             );
             return;
         }
@@ -3514,7 +3548,10 @@ impl AppState {
             .sources
             .source_ref(&key, info.page_count, &info.pdf_version)
         else {
-            self.ui.notice = Some("The opened file could not be pinned for editing.".to_string());
+            self.notify(
+                NoticeKind::Error,
+                "The opened file could not be pinned for editing.",
+            );
             return;
         };
 
@@ -3682,12 +3719,15 @@ impl AppState {
                     .map(|name| name.to_string_lossy().to_string())
                     .unwrap_or_else(|| path.display().to_string());
                 self.ui.insert_pages.notice = None;
-                self.ui.notice = Some(format!(
-                    "{} page{} inserted from {}. Save writes the new plan.",
-                    pages.len(),
-                    if pages.len() == 1 { "" } else { "s" },
-                    name
-                ));
+                self.notify(
+                    NoticeKind::Success,
+                    format!(
+                        "{} page{} inserted from {}. Save writes the new plan.",
+                        pages.len(),
+                        if pages.len() == 1 { "" } else { "s" },
+                        name
+                    ),
+                );
                 if self.ui.modal == Some(Modal::InsertPages) {
                     self.ui.close_modal();
                 }
@@ -3769,20 +3809,21 @@ impl AppState {
         match candidate {
             Ok(model) => {
                 if let Err(error) = tab.session_mut().commit(label, |_| Ok(model)) {
-                    self.ui.notice = Some(error.user_message());
+                    self.notify(NoticeKind::Error, error.user_message());
                     return CommandOutcome::NothingToDo;
                 }
                 tab.prune_selection();
                 if structural && changed && !self.pending_crops.is_empty() {
                     self.pending_crops.clear();
-                    self.ui.notice = Some(
-                        "Staged crops were cleared because the page order changed.".to_string(),
+                    self.notify(
+                        NoticeKind::Info,
+                        "Staged crops were cleared because the page order changed.",
                     );
                 }
                 CommandOutcome::Ran
             }
             Err(error) => {
-                self.ui.notice = Some(error.user_message());
+                self.notify(NoticeKind::Error, error.user_message());
                 CommandOutcome::NothingToDo
             }
         }
@@ -3804,8 +3845,9 @@ impl AppState {
             Ok(model) => {
                 if !self.pending_crops.is_empty() {
                     self.pending_crops.clear();
-                    self.ui.notice = Some(
-                        "Staged crops were cleared because the pages were extracted.".to_string(),
+                    self.notify(
+                        NoticeKind::Info,
+                        "Staged crops were cleared because the pages were extracted.",
                     );
                 }
                 self.tabs.clear_all_selections();
@@ -3815,7 +3857,7 @@ impl AppState {
                 CommandOutcome::Ran
             }
             Err(error) => {
-                self.ui.notice = Some(error.user_message());
+                self.notify(NoticeKind::Error, error.user_message());
                 CommandOutcome::NothingToDo
             }
         }
@@ -3830,7 +3872,10 @@ impl AppState {
     pub fn run(&mut self, id: CommandId, focus: Option<egui::Id>) -> CommandOutcome {
         let availability = commands::spec(id).availability(&self.command_context());
         if !availability.is_enabled() {
-            self.ui.notice = availability.message();
+            match availability.message() {
+                Some(message) => self.notify(NoticeKind::Info, message),
+                None => self.ui.notice = None,
+            }
             return CommandOutcome::Unavailable(availability);
         }
         self.ui.notice = None;
@@ -3888,6 +3933,7 @@ impl AppState {
             CommandId::Palette => self.ui.palette.open(focus),
             CommandId::Shortcuts => self.ui.open_modal(Modal::Shortcuts, focus),
             CommandId::Settings => self.ui.open_modal(Modal::Settings, focus),
+            CommandId::Notifications => self.open_notifications(focus),
             CommandId::CloseTab => {
                 if let Some(id) = self.tabs.active() {
                     self.close_tab(id);
@@ -5665,6 +5711,89 @@ mod tests {
         state.open_office(None, None);
         assert_eq!(state.ui.office.output, "C:////Docs////report.pdf");
         assert_eq!(state.ui.office.converter, "C:////Tools////office2pdf.exe");
+    }
+
+    #[test]
+    fn a_finished_job_is_recorded_in_the_notification_centre() {
+        let mut state = state_with_a_document();
+        state
+            .queue_save(Path::new("saved.pdf"), CollisionPolicy::Replace, false)
+            .expect("queue");
+        let job = state.job.as_ref().expect("job").id;
+        state.apply_event(Event::JobDone {
+            job,
+            ok: true,
+            code: None,
+            message: Some("Saved C:////out////saved.pdf.".to_string()),
+            payload: Some(libellus_core::JobPayload {
+                path: Some(PathBuf::from("saved.pdf")),
+                bytes: None,
+                pages: None,
+            }),
+        });
+
+        let entries = state.ui.notifications.entries();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].kind, NoticeKind::Success);
+        assert_eq!(entries[0].message, "Saved C:////out////saved.pdf.");
+        assert_eq!(state.ui.notice.as_deref(), Some(entries[0].message.as_str()));
+        assert_eq!(state.ui.notifications.unread(), 1);
+    }
+
+    #[test]
+    fn a_failed_job_is_recorded_as_an_error() {
+        let mut state = state_with_a_document();
+        state
+            .queue_save(Path::new("saved.pdf"), CollisionPolicy::Replace, false)
+            .expect("queue");
+        let job = state.job.as_ref().expect("job").id;
+        state.apply_event(Event::JobDone {
+            job,
+            ok: false,
+            code: Some(ErrorCode::Io),
+            message: Some("The destination was locked.".to_string()),
+            payload: None,
+        });
+
+        let entries = state.ui.notifications.entries();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].kind, NoticeKind::Error);
+        assert_eq!(entries[0].message, "The destination was locked.");
+        assert_eq!(state.ui.notice.as_deref(), Some("The destination was locked."));
+    }
+
+    #[test]
+    fn a_refused_command_is_recorded_as_info() {
+        let mut state = AppState::new(Settings::default());
+        let outcome = state.run(CommandId::Ocr, None);
+        assert!(matches!(outcome, CommandOutcome::Unavailable(_)));
+
+        let entries = state.ui.notifications.entries();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].kind, NoticeKind::Info);
+        assert!(!entries[0].message.is_empty());
+        assert_eq!(state.ui.notice.as_deref(), Some(entries[0].message.as_str()));
+    }
+
+    #[test]
+    fn opening_the_notification_centre_marks_every_entry_read() {
+        let mut state = AppState::new(Settings::default());
+        state.notify(NoticeKind::Info, "First");
+        state.notify(NoticeKind::Error, "Second");
+        assert_eq!(state.ui.notifications.unread(), 2);
+
+        state.open_notifications(None);
+        assert_eq!(state.ui.modal, Some(Modal::Notifications));
+        assert_eq!(state.ui.notifications.unread(), 0);
+        assert_eq!(state.ui.notifications.entries().len(), 2);
+        assert!(state.ui.notifications.entries().iter().all(|entry| entry.read));
+    }
+
+    #[test]
+    fn the_notifications_command_opens_the_centre() {
+        let mut state = AppState::new(Settings::default());
+        assert_eq!(state.run(CommandId::Notifications, None), CommandOutcome::Ran);
+        assert_eq!(state.ui.modal, Some(Modal::Notifications));
     }
 
     #[test]

@@ -13,6 +13,7 @@ use eframe::egui::{self, Align2, Color32, FontId, Margin, Rect, RichText, Sense,
 use crate::format;
 use crate::input::commands::{self, CommandId};
 use crate::render::viewer_state::ViewerState;
+use crate::state::notifications::NoticeKind;
 use crate::state::ui::{DocumentToolsSection, Mode, OverlayKind, SettingsPanel, ToolKind, View};
 use crate::state::AppState;
 use crate::theme;
@@ -440,14 +441,28 @@ fn topbar(ctx: &egui::Context, state: &mut AppState, dark: bool) {
                     }
                     ui.add_space(4.0);
 
-                    // Notifications: repeats the last notice, or says there is none.
-                    if icon_button(ui, p, "🔔", "Notifikasi").clicked() {
-                        let message = state
-                            .ui
-                            .notice
-                            .clone()
-                            .unwrap_or_else(|| "Tidak ada notifikasi baru.".to_string());
-                        state.ui.studio.toast = Some(message);
+                    // Notifications: opens the centre. A badge counts unread
+                    // entries so the bell says something before it is opened.
+                    let bell = icon_button(ui, p, "🔔", "Notifikasi");
+                    let unread = state.ui.notifications.unread();
+                    if unread > 0 {
+                        let badge = bell.rect.right_top() + Vec2::new(-4.0, 4.0);
+                        ui.painter()
+                            .circle_filled(badge, 8.0, Color32::from_rgb(0xE5, 0x48, 0x4D));
+                        ui.painter().text(
+                            badge,
+                            Align2::CENTER_CENTER,
+                            if unread > 9 {
+                                "9+".to_string()
+                            } else {
+                                unread.to_string()
+                            },
+                            FontId::proportional(10.0),
+                            Color32::WHITE,
+                        );
+                    }
+                    if bell.clicked() {
+                        act = Some(Act::Run(CommandId::Notifications));
                     }
 
                     // Theme toggle.
@@ -535,6 +550,14 @@ fn view_body(ui: &mut egui::Ui, state: &mut AppState, dark: bool) {
     }
 }
 
+/// Refuses an action that needs an open document, in both places the user
+/// looks: the transient toast and the notification centre.
+fn need_document(state: &mut AppState) {
+    let message = "Buka dokumen terlebih dahulu.";
+    state.notify(NoticeKind::Info, message);
+    state.ui.studio.toast = Some(message.to_string());
+}
+
 fn apply(state: &mut AppState, act: Act) {
     match act {
         Act::Run(id) => {
@@ -543,7 +566,7 @@ fn apply(state: &mut AppState, act: Act) {
         Act::View(view) => state.show_view(view),
         Act::Export(format) => {
             if state.tabs.is_empty() {
-                state.ui.studio.toast = Some("Buka dokumen terlebih dahulu.".to_string());
+                need_document(state);
                 state.show_view(View::Editor);
             } else {
                 state.open_export(format, None);
@@ -551,14 +574,14 @@ fn apply(state: &mut AppState, act: Act) {
         }
         Act::Tools(kind) => {
             if state.tabs.is_empty() {
-                state.ui.studio.toast = Some("Buka dokumen terlebih dahulu.".to_string());
+                need_document(state);
             } else {
                 state.open_tools(kind, None);
             }
         }
         Act::Overlay(kind) => {
             if state.tabs.is_empty() {
-                state.ui.studio.toast = Some("Buka dokumen terlebih dahulu.".to_string());
+                need_document(state);
             } else {
                 state.open_overlay_kind(kind);
             }
@@ -567,14 +590,14 @@ fn apply(state: &mut AppState, act: Act) {
         Act::Office(format) => state.open_office(None, format),
         Act::Protect => {
             if state.tabs.is_empty() {
-                state.ui.studio.toast = Some("Buka dokumen terlebih dahulu.".to_string());
+                need_document(state);
             } else {
                 state.open_protect(None);
             }
         }
         Act::DocTools(section) => {
             if state.tabs.is_empty() {
-                state.ui.studio.toast = Some("Buka dokumen terlebih dahulu.".to_string());
+                need_document(state);
             } else {
                 state.open_document_tools_section(section);
             }
@@ -1857,6 +1880,7 @@ fn settings_general(ui: &mut egui::Ui, state: &mut AppState, p: &theme::Palette,
     setting_row(ui, p, "Berkas terakhir", "Daftar file yang pernah dibuka", |ui| {
         if ui.button("Bersihkan daftar").clicked() {
             state.prefs.recents.clear();
+            state.notify(NoticeKind::Info, "Daftar file terakhir dibersihkan.");
             state.ui.studio.toast = Some("Daftar file terakhir dibersihkan.".to_string());
         }
     });

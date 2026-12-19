@@ -17,6 +17,7 @@ use libellus_core::pdf::atomic::CollisionPolicy;
 use libellus_core::Progress;
 
 use crate::format;
+use crate::state::notifications::NotificationCenter;
 use crate::state::prefs::Settings;
 use crate::ui::palette::PaletteState;
 
@@ -929,6 +930,8 @@ pub enum Modal {
     Import,
     /// DOCX, XLSX or PPTX through a converter binary the user names (FR-109).
     Office,
+    /// The session's notifications, opened from the topbar bell.
+    Notifications,
     /// One scanner page becomes a PNG and then one PDF page through `images_to_pdf`.
     Scan,
     /// Text, raster and Office exports through the one export job model.
@@ -1131,6 +1134,8 @@ pub struct UiState {
     pub capture: CaptureForm,
     pub scan: ScanForm,
     pub export: ExportForm,
+    /// The session's notification log behind the topbar bell.
+    pub notifications: NotificationCenter,
     pub print: PrintForm,
     pub preflight: PreflightForm,
     pub compare: CompareForm,
@@ -1203,6 +1208,7 @@ impl UiState {
             capture: CaptureForm::new(),
             scan: ScanForm::new(),
             export: ExportForm::new(),
+            notifications: NotificationCenter::default(),
             print: PrintForm::new(),
             preflight: PreflightForm::new(),
             compare: CompareForm::new(),

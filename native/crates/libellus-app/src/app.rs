@@ -24,6 +24,7 @@ use crate::render::{Channels, EventSink};
 use crate::render::{job_thread, render_thread};
 #[cfg(not(target_arch = "wasm32"))]
 use std::sync::Arc;
+use crate::state::notifications::NoticeKind;
 use crate::state::prefs::{Settings, WindowGeometry};
 use crate::state::{AppState, CommandOutcome, EscapeOutcome};
 use crate::{theme, ui};
@@ -93,7 +94,7 @@ impl LibellusApp {
         // lands in the document instead of the home screen.
         if let Some(path) = startup {
             if let Err(message) = state.queue_open(&path) {
-                state.ui.notice = Some(message);
+                state.notify(NoticeKind::Error, message);
             }
         }
 
@@ -221,8 +222,9 @@ impl eframe::App for LibellusApp {
                 _ => self.channels.command_tx.try_send(command),
             };
             if sent.is_err() {
-                self.state.ui.notice = Some(
-                    "The worker is busy. Wait for the current task and try again.".to_string(),
+                self.state.notify(
+                    NoticeKind::Error,
+                    "The worker is busy. Wait for the current task and try again.",
                 );
             }
         }
