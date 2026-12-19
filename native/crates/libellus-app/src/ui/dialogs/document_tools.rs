@@ -193,6 +193,68 @@ fn fields(ui: &mut egui::Ui, state: &mut AppState) {
         "tools-field-url",
         &mut state.ui.document_tools.field_submit_url,
     );
+
+    ui.add_space(theme::SPACE_3);
+    ui.separator();
+    ui.label(egui::RichText::new("Detect field areas").strong());
+    ui.label("Detection reads the page's paragraph model: a label ending with a colon proposes a text box to its right, and a lone square marker proposes a checkbox. Nothing is created until you choose candidates and stage them.");
+    ui.horizontal(|ui| {
+        if ui.button("Detect fields").clicked() {
+            state.detect_form_fields();
+        }
+        if state.ui.document_tools.detect_loading {
+            ui.label(egui::RichText::new("Reading page text…").size(theme::TYPE_SMALL));
+        }
+    });
+    let candidates = state.ui.document_tools.detect_candidates.clone();
+    if !candidates.is_empty() {
+        let selected = state.ui.document_tools.detect_selected.clone();
+        let mut toggles: Vec<u32> = Vec::new();
+        egui::ScrollArea::vertical()
+            .id_salt("tools-field-candidates")
+            .max_height(140.0)
+            .show(ui, |ui| {
+                for candidate in &candidates {
+                    let mut checked = selected.contains(&candidate.id);
+                    let label = format!(
+                        "#{} · page {} · {} · {} · [{:.1}, {:.1}, {:.1}, {:.1}] pt",
+                        candidate.id,
+                        candidate.page,
+                        candidate.proposed_type,
+                        candidate.label,
+                        candidate.box_.llx,
+                        candidate.box_.lly,
+                        candidate.box_.urx,
+                        candidate.box_.ury
+                    );
+                    if ui
+                        .checkbox(&mut checked, label)
+                        .on_hover_text(&candidate.basis)
+                        .changed()
+                    {
+                        toggles.push(candidate.id);
+                    }
+                }
+            });
+        for id in toggles {
+            state.toggle_detected_field(id);
+        }
+        ui.horizontal(|ui| {
+            if ui.button("Stage selected fields").clicked() {
+                if let Err(reason) = state.stage_detected_fields() {
+                    state.ui.document_tools.notice = Some(reason);
+                }
+            }
+            let chosen = state.ui.document_tools.detect_selected.len();
+            ui.label(
+                egui::RichText::new(format!("{chosen} of {} selected", candidates.len()))
+                    .size(theme::TYPE_SMALL),
+            );
+        });
+    }
+    ui.label(
+        egui::RichText::new(libellus_core::FIELD_DETECTION_LIMITATION).size(theme::TYPE_SMALL),
+    );
 }
 
 fn redact(ui: &mut egui::Ui, state: &mut AppState) {

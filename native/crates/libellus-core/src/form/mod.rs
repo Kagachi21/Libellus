@@ -42,7 +42,9 @@ use crate::pdf::resources;
 use crate::textcodec::decode_pdf_text;
 
 pub use calc::{parse_assignment, CalcRefusal, CALC_FUNCTIONS, CALC_LIMITATION};
-pub use detect::{detect as detect_fields, FieldCandidate, FIELD_DETECTION_LIMITATION};
+pub use detect::{
+    detect as detect_fields, field_name_from_label, FieldCandidate, FIELD_DETECTION_LIMITATION,
+};
 
 /// The font resource name every generated appearance uses.
 const FIELD_FONT: &str = "Helv";

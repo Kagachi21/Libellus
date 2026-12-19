@@ -120,9 +120,9 @@ pub use font_subset::{
     embed as embed_font, FontFace, FontRefusal, FONT_SUBSET_LIMITATION,
 };
 pub use form::{
-    inspect as inspect_fields, CalcSpec, FieldCandidate, FieldFill, FieldInfo, FieldKind,
-    FieldReport, FieldSpec, FormRefusal, CALC_LIMITATION, FIELD_DETECTION_LIMITATION,
-    FORM_LIMITATION,
+    detect_fields, field_name_from_label, inspect as inspect_fields, CalcSpec, FieldCandidate,
+    FieldFill, FieldInfo, FieldKind, FieldReport, FieldSpec, FormRefusal, CALC_LIMITATION,
+    FIELD_DETECTION_LIMITATION, FORM_LIMITATION,
 };
 pub use geom::{PageTransform, PdfPoint, PdfRect, Rotation};
 pub use handoff::{

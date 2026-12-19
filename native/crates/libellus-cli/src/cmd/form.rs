@@ -187,7 +187,7 @@ fn detect_run(args: &FormArgs) -> CommandResult {
     let mut used: BTreeSet<String> = BTreeSet::new();
     let mut specs = Vec::with_capacity(selected.len());
     for candidate in &selected {
-        let base = field_name_from_label(&candidate.label);
+        let base = libellus_core::field_name_from_label(&candidate.label);
         let mut name = base.clone();
         let mut suffix = 2u32;
         while !used.insert(name.clone()) {
@@ -239,29 +239,5 @@ fn detect_run(args: &FormArgs) -> CommandResult {
         emit_json(&report)
     } else {
         emit_text(&report.human())
-    }
-}
-
-/// A label becomes a field name: ASCII letters and digits kept, everything
-/// else collapsed to `_`, and a name that would be empty becomes `field`.
-fn field_name_from_label(label: &str) -> String {
-    let mut out = String::new();
-    let mut last_underscore = false;
-    for ch in label.chars() {
-        if ch.is_ascii_alphanumeric() {
-            out.push(ch.to_ascii_lowercase());
-            last_underscore = false;
-        } else if !last_underscore && !out.is_empty() {
-            out.push('_');
-            last_underscore = true;
-        }
-    }
-    while out.ends_with('_') {
-        out.pop();
-    }
-    if out.is_empty() {
-        "field".to_string()
-    } else {
-        out
     }
 }

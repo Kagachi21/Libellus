@@ -1985,6 +1985,196 @@ impl AppState {
         Ok(())
     }
 
+    /// Runs FR-103 form-area detection over the document's output pages.
+    ///
+    /// Detection reads the paragraph model core builds from the page text the
+    /// render worker extracted. A page with no cached text queues one
+    /// extraction, and detection finishes when `TextExtracted` delivers every
+    /// missing page. Nothing is staged: candidates stay suggestions until the
+    /// user chooses them.
+    pub fn detect_form_fields(&mut self) {
+        if self.active_tab().is_none() {
+            self.ui.document_tools.notice = Some("Open a document first.".to_string());
+            return;
+        }
+        let missing = {
+            let tab = self.active_tab().expect("checked above");
+            let mut missing: Vec<(SourceKey, u32)> = Vec::new();
+            for entry in &tab.model().pages {
+                let pair = (entry.source_key.clone(), entry.source_index);
+                if tab.text(entry.source_index).is_empty() && !missing.contains(&pair) {
+                    missing.push(pair);
+                }
+            }
+            missing
+        };
+        {
+            let form = &mut self.ui.document_tools;
+            form.notice = None;
+            form.detect_candidates.clear();
+            form.detect_selected.clear();
+            form.detect_loading = false;
+            form.detect_generation = None;
+            form.detect_waiting.clear();
+        }
+        if missing.is_empty() {
+            self.finish_form_detection();
+            return;
+        }
+        let generation = self
+            .active_tab_mut()
+            .map(|tab| tab.next_text_generation())
+            .unwrap_or(0);
+        {
+            let form = &mut self.ui.document_tools;
+            form.detect_loading = true;
+            form.detect_generation = Some(generation);
+            form.detect_waiting = missing.clone();
+        }
+        for (key, index) in missing {
+            self.queue(Command::ExtractText {
+                key,
+                index,
+                generation,
+            });
+        }
+    }
+
+    /// Builds one layout per page that has text and asks core to detect.
+    fn finish_form_detection(&mut self) {
+        let computed = {
+            let Some(tab) = self.active_tab() else {
+                return;
+            };
+            let mut layouts = Vec::new();
+            let mut widths = Vec::new();
+            let mut refusal: Option<String> = None;
+            for (position, entry) in tab.model().pages.iter().enumerate() {
+                let lines = tab.text(entry.source_index);
+                if lines.is_empty() {
+                    continue;
+                }
+                let blocks = match libellus_core::layout::blocks(lines) {
+                    Ok(blocks) => blocks,
+                    Err(error) => {
+                        refusal = Some(error.user_message());
+                        break;
+                    }
+                };
+                let width = tab
+                    .page_box(&entry.source_key, entry.source_index)
+                    .map(|box_| box_.width_pt)
+                    .unwrap_or(0.0);
+                layouts.push(libellus_core::layout::PageLayout {
+                    page: position as u32 + 1,
+                    blocks,
+                });
+                widths.push(width);
+            }
+            match refusal {
+                Some(message) => Err(message),
+                None => {
+                    let candidates = libellus_core::detect_fields(&layouts, &widths);
+                    Ok((layouts.len(), candidates))
+                }
+            }
+        };
+        let form = &mut self.ui.document_tools;
+        form.detect_loading = false;
+        form.detect_generation = None;
+        form.detect_waiting.clear();
+        match computed {
+            Ok((pages, candidates)) => {
+                let count = candidates.len();
+                form.notice = Some(if count == 0 {
+                    "No form field candidates were found. Detection proposes a box only beside a label that ends with a colon, and a checkbox only for a lone square marker.".to_string()
+                } else {
+                    format!(
+                        "Detected {count} field candidate{} across {pages} page(s). Choose the ones to create; nothing is staged yet.",
+                        if count == 1 { "" } else { "s" }
+                    )
+                });
+                form.detect_candidates = candidates;
+            }
+            Err(message) => {
+                form.detect_candidates.clear();
+                form.notice = Some(message);
+            }
+        }
+    }
+
+    /// Chooses or unchoses one detected candidate.
+    pub fn toggle_detected_field(&mut self, id: u32) {
+        let form = &mut self.ui.document_tools;
+        if !form.detect_selected.insert(id) {
+            form.detect_selected.remove(&id);
+        }
+    }
+
+    /// Turns the chosen candidates into staged fields for the next Save.
+    ///
+    /// Names come from core's one label-to-name rule and are made unique
+    /// against fields already staged, so two candidates with the same label
+    /// become `name` and `name_2` rather than overwriting each other.
+    pub fn stage_detected_fields(&mut self) -> Result<(), String> {
+        if self.ui.document_tools.detect_loading {
+            return Err("Detection is still reading the page text.".to_string());
+        }
+        let form = &self.ui.document_tools;
+        if form.detect_selected.is_empty() {
+            return Err("Choose at least one detected candidate to create a field.".to_string());
+        }
+        let chosen: Vec<libellus_core::FieldCandidate> = form
+            .detect_candidates
+            .iter()
+            .filter(|candidate| form.detect_selected.contains(&candidate.id))
+            .cloned()
+            .collect();
+        if chosen.is_empty() {
+            return Err("The chosen candidates are not in the current list. Detect again.".to_string());
+        }
+        let mut used: BTreeSet<String> = self
+            .pending_edits
+            .field_adds
+            .iter()
+            .map(|field| field.name.clone())
+            .collect();
+        let mut specs = Vec::with_capacity(chosen.len());
+        for candidate in &chosen {
+            let base = libellus_core::field_name_from_label(&candidate.label);
+            let mut name = base.clone();
+            let mut suffix = 2u32;
+            while !used.insert(name.clone()) {
+                name = format!("{base}_{suffix}");
+                suffix = suffix.saturating_add(1);
+            }
+            let kind = if candidate.proposed_type == "checkbox" {
+                libellus_core::FieldKind::Checkbox
+            } else {
+                libellus_core::FieldKind::Text
+            };
+            specs.push(libellus_core::FieldSpec {
+                page: candidate.page,
+                name,
+                kind,
+                rect: candidate.box_,
+                value: None,
+                options: Vec::new(),
+                // Zero lets core derive the size from the rectangle.
+                font_size: 0.0,
+                submit_url: None,
+            });
+        }
+        let count = specs.len();
+        self.pending_edits.field_adds.extend(specs);
+        self.ui.document_tools.detect_selected.clear();
+        self.ui.document_tools.notice = Some(format!(
+            "{count} field{} staged for the next Save. Fields are not created until then.",
+            if count == 1 { "" } else { "s" }
+        ));
+        Ok(())
+    }
+
     /// Stages a text or image-pixel redaction. Both refuse the whole write if
     /// the region cannot be proved clear, so staging only records the region.
     pub fn stage_redaction(&mut self) -> Result<(), String> {
@@ -4068,6 +4258,36 @@ impl AppState {
                 }
                 if let Some(lines) = edit_lines {
                     self.apply_text_edit_blocks(&lines);
+                }
+                if applied {
+                    let ready = if self.ui.document_tools.detect_loading
+                        && self.ui.document_tools.detect_generation == Some(generation)
+                    {
+                        let waiting = &mut self.ui.document_tools.detect_waiting;
+                        if let Some(position) = waiting
+                            .iter()
+                            .position(|(other_key, other_index)| {
+                                *other_key == key && *other_index == index
+                            })
+                        {
+                            waiting.remove(position);
+                            Some(waiting.is_empty())
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+                    if ready == Some(true) {
+                        self.finish_form_detection();
+                    }
+                } else if self.ui.document_tools.detect_generation == Some(generation) {
+                    let form = &mut self.ui.document_tools;
+                    form.detect_loading = false;
+                    form.detect_generation = None;
+                    form.detect_waiting.clear();
+                    form.notice =
+                        Some("The page changed while detecting. Run Detect fields again.".to_string());
                 }
                 if !applied {
                     self.notify(
@@ -7106,5 +7326,186 @@ mod tests {
         state.ui.attachments.name = "absent.txt".to_string();
         assert!(state.extract_attachment_to().is_err());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn detecting_form_fields_proposes_candidates_and_stages_the_chosen_ones() {
+        let mut state = state_with_a_document();
+        {
+            let tab = state.tabs.active_tab_mut().expect("tab");
+            tab.set_text(
+                0,
+                vec![
+                    text_line("Name:", 50.0, 700.0, "F1", 10.0),
+                    text_line("[ ]", 50.0, 650.0, "F1", 10.0),
+                ],
+            );
+            tab.set_text(1, vec![text_line("Name:", 50.0, 700.0, "F1", 10.0)]);
+            tab.set_text(2, vec![text_line("Plain paragraph", 50.0, 700.0, "F1", 10.0)]);
+        }
+
+        state.detect_form_fields();
+        assert!(!state.ui.document_tools.detect_loading, "cached text needs no extraction");
+        let candidates = state.ui.document_tools.detect_candidates.clone();
+        assert_eq!(candidates.len(), 3, "{candidates:?}");
+        assert_eq!(candidates[0].page, 1);
+        assert_eq!(candidates[0].proposed_type, "text");
+        assert_eq!(candidates[0].label, "Name");
+        assert_eq!(candidates[1].page, 1);
+        assert_eq!(candidates[1].proposed_type, "checkbox");
+        assert_eq!(candidates[2].page, 2);
+        assert_eq!(candidates[2].label, "Name");
+        assert!(state.pending_edits.field_adds.is_empty(), "detection stages nothing");
+
+        // Staging needs a choice.
+        assert!(state.stage_detected_fields().is_err());
+        for candidate in &candidates {
+            state.toggle_detected_field(candidate.id);
+        }
+        assert_eq!(state.ui.document_tools.detect_selected.len(), 3);
+        state.stage_detected_fields().expect("stage detected");
+        assert_eq!(state.staged_document_edit_count(), 3);
+
+        let adds = &state.pending_edits.field_adds;
+        assert_eq!(adds[0].name, "name");
+        assert_eq!(adds[0].kind, libellus_core::FieldKind::Text);
+        assert_eq!(adds[0].page, 1);
+        assert_eq!(adds[0].rect, candidates[0].box_);
+        assert_eq!(adds[0].font_size, 0.0);
+        assert_eq!(adds[1].name, "field");
+        assert_eq!(adds[1].kind, libellus_core::FieldKind::Checkbox);
+        assert_eq!(adds[1].rect, candidates[1].box_);
+        assert_eq!(adds[2].name, "name_2", "a repeated label gets a suffix");
+        assert_eq!(adds[2].page, 2);
+        assert!(state.ui.document_tools.detect_selected.is_empty());
+
+        state
+            .queue_save(Path::new("saved.pdf"), CollisionPolicy::Replace, false)
+            .expect("queue save");
+        let commands = state.take_commands();
+        match commands.as_slice() {
+            [Command::Run {
+                job: JobKind::SaveWith { materialisation, .. },
+                ..
+            }] => {
+                assert_eq!(materialisation.form_adds.len(), 3);
+                assert_eq!(materialisation.form_adds[1].kind, libellus_core::FieldKind::Checkbox);
+            }
+            other => panic!("expected one save command, got {}", other.len()),
+        }
+    }
+
+    #[test]
+    fn detecting_form_fields_waits_for_extracted_text_and_then_runs() {
+        let mut state = state_with_a_document();
+        let (key, pages) = {
+            let tab = state.tabs.active_tab().expect("tab");
+            let pages: Vec<u32> = tab
+                .model()
+                .pages
+                .iter()
+                .map(|entry| entry.source_index)
+                .collect();
+            (tab.model().pages[0].source_key.clone(), pages)
+        };
+        state.detect_form_fields();
+        assert!(state.ui.document_tools.detect_loading);
+        let commands = state.take_commands();
+        let mut generation = 0;
+        let mut asked: Vec<u32> = Vec::new();
+        for command in &commands {
+            match command {
+                Command::ExtractText {
+                    index, generation: sent, ..
+                } => {
+                    if generation == 0 {
+                        generation = *sent;
+                    }
+                    assert_eq!(*sent, generation, "one generation covers the whole run");
+                    asked.push(*index);
+                }
+                other => panic!("unexpected command {other:?}"),
+            }
+        }
+        assert_eq!(asked, pages);
+
+        // Still waiting while a page has not arrived.
+        state.stage_detected_fields().expect_err("loading refuses staging");
+        state.apply_event(Event::TextExtracted {
+            key: key.clone(),
+            index: pages[0],
+            generation,
+            lines: vec![text_line("Name:", 50.0, 700.0, "F1", 10.0)],
+        });
+        assert!(state.ui.document_tools.detect_loading, "two pages still missing");
+        state.apply_event(Event::TextExtracted {
+            key: key.clone(),
+            index: pages[1],
+            generation,
+            lines: vec![text_line("Email:", 50.0, 700.0, "F1", 10.0)],
+        });
+        state.apply_event(Event::TextExtracted {
+            key,
+            index: pages[2],
+            generation,
+            lines: Vec::new(),
+        });
+        assert!(!state.ui.document_tools.detect_loading);
+        let candidates = &state.ui.document_tools.detect_candidates;
+        assert_eq!(candidates.len(), 2, "{candidates:?}");
+        assert_eq!(candidates[0].label, "Name");
+        assert_eq!(candidates[1].page, 2);
+        assert_eq!(candidates[1].label, "Email");
+    }
+
+    #[test]
+    fn a_detection_with_nothing_to_propose_says_so_and_stages_nothing() {
+        let mut state = state_with_a_document();
+        {
+            let tab = state.tabs.active_tab_mut().expect("tab");
+            tab.set_text(0, vec![text_line("No label here", 50.0, 700.0, "F1", 10.0)]);
+            tab.set_text(1, Vec::new());
+            tab.set_text(2, Vec::new());
+        }
+        // Pages with no cached text queue extraction; reply empty so the run finishes.
+        state.detect_form_fields();
+        let commands = state.take_commands();
+        let key = state
+            .tabs
+            .active_tab()
+            .expect("tab")
+            .model()
+            .pages[0]
+            .source_key
+            .clone();
+        let mut generation = 0;
+        for command in commands {
+            if let Command::ExtractText { index, generation: sent, .. } = command {
+                generation = sent;
+                state.apply_event(Event::TextExtracted {
+                    key: key.clone(),
+                    index,
+                    generation,
+                    lines: Vec::new(),
+                });
+            }
+        }
+        assert!(!state.ui.document_tools.detect_loading);
+        assert!(state.ui.document_tools.detect_candidates.is_empty());
+        let notice = state.ui.document_tools.notice.clone().unwrap_or_default();
+        assert!(notice.contains("No form field candidates"), "{notice}");
+        assert!(state.stage_detected_fields().is_err());
+        assert_eq!(state.staged_document_edit_count(), 0);
+
+        // No document at all is a sentence, not a panic.
+        let mut empty = AppState::new(Settings::default());
+        empty.detect_form_fields();
+        assert!(empty
+            .ui
+            .document_tools
+            .notice
+            .as_deref()
+            .is_some_and(|text| text.contains("Open a document first")));
+        assert!(empty.ui.document_tools.detect_candidates.is_empty());
     }
 }

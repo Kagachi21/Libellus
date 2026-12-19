@@ -131,6 +131,33 @@ fn propose(block: &Block, page_width: Option<f64>, blocks: &[Block]) -> Option<F
     })
 }
 
+/// A label becomes a field name: ASCII letters and digits kept, everything
+/// else collapsed to `_`, and a name that would be empty becomes `field`.
+///
+/// One implementation for every surface that turns a detected label into a
+/// field: the CLI and the app must not each invent their own spelling.
+pub fn field_name_from_label(label: &str) -> String {
+    let mut out = String::new();
+    let mut last_underscore = false;
+    for ch in label.chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch.to_ascii_lowercase());
+            last_underscore = false;
+        } else if !last_underscore && !out.is_empty() {
+            out.push('_');
+            last_underscore = true;
+        }
+    }
+    while out.ends_with('_') {
+        out.pop();
+    }
+    if out.is_empty() {
+        "field".to_string()
+    } else {
+        out
+    }
+}
+
 fn font_size(line: &LayoutLine) -> Option<f64> {
     let declared = line.font.size_pt;
     let size = if declared.is_finite() && declared > 0.0 {
@@ -305,5 +332,13 @@ mod tests {
         let layout = page(1, vec![block(0, vec![line(":", 50.0, 700.0, 10.0)])]);
 
         assert!(detect(&[layout], &[600.0]).is_empty());
+    }
+
+    #[test]
+    fn a_label_becomes_a_safe_field_name() {
+        assert_eq!(field_name_from_label("Full Name"), "full_name");
+        assert_eq!(field_name_from_label("  E-mail:  "), "e_mail");
+        assert_eq!(field_name_from_label("[ ]"), "field");
+        assert_eq!(field_name_from_label("A__B 2"), "a_b_2");
     }
 }

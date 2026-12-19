@@ -913,6 +913,16 @@ pub struct DocumentToolsForm {
     pub field_options: String,
     /// Push button only: the http/https URL its `/SubmitForm` action targets.
     pub field_submit_url: String,
+    /// FR-103 candidates from the last detection run, in core's order.
+    pub detect_candidates: Vec<libellus_core::FieldCandidate>,
+    /// Ids of candidates chosen to become fields.
+    pub detect_selected: std::collections::BTreeSet<u32>,
+    /// True while detection waits for page text to be extracted.
+    pub detect_loading: bool,
+    /// Generation of the extraction request detection is waiting on.
+    pub detect_generation: Option<u64>,
+    /// Source pages whose text detection is still waiting for.
+    pub detect_waiting: Vec<(libellus_core::source::SourceKey, u32)>,
     pub redact_page: String,
     pub redact_rect: [String; 4],
     pub redact_images: bool,
@@ -976,6 +986,11 @@ impl DocumentToolsForm {
             field_rect: ["10".to_string(), "10".to_string(), "120".to_string(), "30".to_string()],
             field_options: String::new(),
             field_submit_url: String::new(),
+            detect_candidates: Vec::new(),
+            detect_selected: std::collections::BTreeSet::new(),
+            detect_loading: false,
+            detect_generation: None,
+            detect_waiting: Vec::new(),
             redact_page: "1".to_string(),
             redact_rect: ["10".to_string(), "10".to_string(), "100".to_string(), "30".to_string()],
             redact_images: false,
