@@ -12,9 +12,12 @@
 // A token table is allowed to hold a token nothing reads yet.
 #![allow(dead_code)]
 
+use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::OnceLock;
+
 use eframe::egui::{self, Color32, Stroke, Vec2};
 
-use crate::state::prefs::ThemeChoice;
+use crate::state::prefs::{AccentChoice, ThemeChoice};
 
 // ---------------------------------------------------------------------------
 // Scale
@@ -66,6 +69,7 @@ pub const PAGE: Color32 = Color32::from_rgb(0xFF, 0xFF, 0xFF);
 // ---------------------------------------------------------------------------
 
 /// One theme's colours, named the way the design's CSS variables name them.
+#[derive(Clone, Copy)]
 pub struct Palette {
     pub dark: bool,
     pub bg: Color32,
@@ -138,12 +142,91 @@ pub const DARK: Palette = Palette {
     success: Color32::from_rgb(0x55, 0xEF, 0xC4),
 };
 
-pub fn palette(dark: bool) -> &'static Palette {
+/// The accent chosen for this process, written by [`set_accent`] when the
+/// preference changes. An atomic rather than a parameter because twenty call
+/// sites draw with `palette(dark)` and none of them should have to know where
+/// the preference came from.
+static ACTIVE_ACCENT: AtomicU8 = AtomicU8::new(0);
+
+/// The accent each choice draws, light theme first and dark theme second.
+const ACCENT_LIGHT: [Color32; 4] = [
+    Color32::from_rgb(0x6C, 0x5C, 0xE7),
+    Color32::from_rgb(0x00, 0xB8, 0x94),
+    Color32::from_rgb(0xE1, 0x70, 0x55),
+    Color32::from_rgb(0x09, 0x84, 0xE3),
+];
+const ACCENT_DARK: [Color32; 4] = [
+    Color32::from_rgb(0x8E, 0x7C, 0xF3),
+    Color32::from_rgb(0x2D, 0xD4, 0xBF),
+    Color32::from_rgb(0xFF, 0x8A, 0x65),
+    Color32::from_rgb(0x4D, 0xA3, 0xFF),
+];
+
+/// The swatch an appearance panel draws for `choice` on a `dark` ground.
+pub fn accent_swatch(choice: AccentChoice, dark: bool) -> Color32 {
     if dark {
-        &DARK
+        ACCENT_DARK[choice as usize]
     } else {
-        &LIGHT
+        ACCENT_LIGHT[choice as usize]
     }
+}
+
+/// Selects the accent every later `palette` call reads.
+pub fn set_accent(choice: AccentChoice) {
+    ACTIVE_ACCENT.store(choice as u8, Ordering::Relaxed);
+}
+
+/// The accent currently installed.
+pub fn active_accent() -> AccentChoice {
+    match ACTIVE_ACCENT.load(Ordering::Relaxed) {
+        1 => AccentChoice::Teal,
+        2 => AccentChoice::Orange,
+        3 => AccentChoice::Blue,
+        _ => AccentChoice::Violet,
+    }
+}
+
+/// `base` with `accent` substituted and its three derived tokens recomputed.
+/// The violet default keeps the exact `LIGHT`/`DARK` constants; the other
+/// accents derive their wash, light and dark shades from the swatch.
+fn with_accent(base: Palette, accent: Color32, dark: bool) -> Palette {
+    let mut palette = base;
+    palette.accent = accent;
+    let alpha = if dark { 0x29_u32 } else { 0x1A_u32 };
+    let channel = |value: u8| ((value as u32 * alpha + 127) / 255) as u8;
+    palette.accent_wash = Color32::from_rgba_premultiplied(
+        channel(accent.r()),
+        channel(accent.g()),
+        channel(accent.b()),
+        alpha as u8,
+    );
+    palette.accent_light = mix(accent, Color32::WHITE, 0.30);
+    palette.accent_dark = mix(accent, Color32::BLACK, 0.18);
+    palette
+}
+
+fn table() -> &'static [Palette; 8] {
+    static TABLE: OnceLock<[Palette; 8]> = OnceLock::new();
+    TABLE.get_or_init(|| {
+        let mut table = [LIGHT; 8];
+        table[0] = LIGHT;
+        table[4] = DARK;
+        for index in 1..4 {
+            table[index] = with_accent(LIGHT, ACCENT_LIGHT[index], false);
+            table[4 + index] = with_accent(DARK, ACCENT_DARK[index], true);
+        }
+        table
+    })
+}
+
+/// The palette for one theme and accent. Pure, so a test can read any
+/// combination without touching the process-wide selection.
+pub fn palette_for(dark: bool, choice: AccentChoice) -> &'static Palette {
+    &table()[if dark { 4 } else { 0 } + choice as usize]
+}
+
+pub fn palette(dark: bool) -> &'static Palette {
+    palette_for(dark, active_accent())
 }
 
 /// Whether a theme choice draws dark.
@@ -164,11 +247,7 @@ pub fn is_dark(choice: ThemeChoice) -> bool {
 /// The three stops of the primary gradient: `#6C5CE7 → #8E7CF3 → #A29BFE`.
 pub fn gradient_stops(dark: bool) -> (Color32, Color32, Color32) {
     let p = palette(dark);
-    let mid = if dark {
-        Color32::from_rgb(0x7C, 0x6C, 0xEA)
-    } else {
-        Color32::from_rgb(0x8E, 0x7C, 0xF3)
-    };
+    let mid = mix(p.accent, p.accent_light, 0.5);
     (p.accent, mid, p.accent_light)
 }
 
@@ -412,6 +491,25 @@ mod tests {
         assert_eq!(steps, [4.0, 8.0, 12.0, 16.0, 24.0, 32.0, 48.0]);
         assert!(steps.windows(2).all(|pair| pair[0] < pair[1]));
         assert!(HAIRLINE < SPACE_1, "a hairline is thinner than the unit");
+    }
+
+    #[test]
+    fn each_accent_changes_the_palette_and_violet_is_the_design_token() {
+        let violet_light = palette_for(false, AccentChoice::Violet);
+        assert_eq!(violet_light.accent, LIGHT.accent);
+        assert_eq!(violet_light.accent_wash, LIGHT.accent_wash);
+        let violet_dark = palette_for(true, AccentChoice::Violet);
+        assert_eq!(violet_dark.accent, DARK.accent);
+
+        let teal = palette_for(false, AccentChoice::Teal);
+        assert_eq!(teal.accent, Color32::from_rgb(0x00, 0xB8, 0x94));
+        assert_ne!(teal.accent, violet_light.accent);
+        assert_ne!(teal.accent_wash, violet_light.accent_wash);
+        assert_ne!(teal.accent_light, violet_light.accent_light);
+
+        let blue_dark = palette_for(true, AccentChoice::Blue);
+        assert_eq!(blue_dark.accent, Color32::from_rgb(0x4D, 0xA3, 0xFF));
+        assert_eq!(blue_dark.bg, DARK.bg, "an accent changes the accent, not the ground");
     }
 
     #[test]

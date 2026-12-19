@@ -39,6 +39,15 @@ pub fn page_count(count: u32) -> String {
     }
 }
 
+/// The letter an avatar circle shows for a display name: the first character,
+/// uppercased, or `L` for the product when no name is set.
+pub fn initial(name: &str) -> String {
+    match name.trim().chars().next() {
+        Some(ch) => ch.to_uppercase().collect(),
+        None => "L".to_string(),
+    }
+}
+
 /// Where pinned source bytes live for this user.
 ///
 /// A fixed directory in the system temp folder, rather than a `dirs` dependency
@@ -163,6 +172,14 @@ mod tests {
     fn a_timestamp_from_the_future_reads_as_just_now() {
         // A clock that stepped backwards must not produce "-3 minutes ago".
         assert_eq!(relative_time(1_000, 5_000), "just now");
+    }
+
+    #[test]
+    fn an_avatar_initial_is_the_first_letter_or_the_product_default() {
+        assert_eq!(initial("rizky"), "R");
+        assert_eq!(initial("  Aditya"), "A");
+        assert_eq!(initial(""), "L");
+        assert_eq!(initial("   "), "L");
     }
 
     #[test]

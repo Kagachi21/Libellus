@@ -39,6 +39,38 @@ pub enum ThemeChoice {
     Dark,
 }
 
+/// The accent colour the appearance panel offers. Violet is the design's
+/// primary; the other three are the design's own swatches. The colour itself
+/// lives in `crate::theme`, so the preference is a name and never a hex value
+/// duplicated in a file on disk.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AccentChoice {
+    #[default]
+    Violet,
+    Teal,
+    Orange,
+    Blue,
+}
+
+impl AccentChoice {
+    pub const ALL: [AccentChoice; 4] = [
+        AccentChoice::Violet,
+        AccentChoice::Teal,
+        AccentChoice::Orange,
+        AccentChoice::Blue,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Violet => "Violet",
+            Self::Teal => "Teal",
+            Self::Orange => "Oranye",
+            Self::Blue => "Biru",
+        }
+    }
+}
+
 /// The window's last position and size.
 ///
 /// `x`/`y` are the outer window's top-left corner in logical points. A monitor
@@ -131,6 +163,17 @@ pub struct Settings {
     /// outside a browser (PRD v1.1 FR-33, `native/docs/ADR.md` ADR-13).
     #[serde(default)]
     pub reduced_motion: bool,
+    /// The accent colour the whole window draws with.
+    #[serde(default)]
+    pub accent: AccentChoice,
+    /// The local display name used as the default author on comments, markup
+    /// and signatures. There is no account; this is a name the user types.
+    #[serde(default)]
+    pub profile_name: String,
+    /// Whether opened and saved files are added to the recent list. Turning it
+    /// off also clears the list that exists.
+    #[serde(default = "default_true")]
+    pub keep_recent_files: bool,
     #[serde(default)]
     pub last_open_dir: Option<PathBuf>,
     #[serde(default)]
@@ -164,6 +207,9 @@ impl Default for Settings {
             schema_version: SETTINGS_SCHEMA_VERSION,
             theme: ThemeChoice::System,
             reduced_motion: false,
+            accent: AccentChoice::Violet,
+            profile_name: String::new(),
+            keep_recent_files: true,
             last_open_dir: None,
             last_save_dir: None,
             window: None,
@@ -246,6 +292,11 @@ impl Settings {
         if let Some(parent) = path.parent() {
             self.last_open_dir = Some(parent.to_path_buf());
         }
+        if !self.keep_recent_files {
+            // The open dialog's starting folder is not the recent list; only
+            // the list itself is what the privacy switch turns off.
+            return;
+        }
         self.recents.retain(|entry| entry.path != path);
         self.recents.insert(
             0,
@@ -282,6 +333,9 @@ impl Settings {
         let mut seen = std::collections::HashSet::new();
         self.recents.retain(|entry| seen.insert(entry.path.clone()));
         self.recents.truncate(limits::MAX_RECENTS);
+        if !self.keep_recent_files {
+            self.recents.clear();
+        }
         if let Some(window) = self.window {
             if !window.is_usable() {
                 self.window = None;
@@ -453,6 +507,48 @@ mod tests {
             .prerequisite()
             .expect("Adobe terms prerequisite")
             .contains("Adobe's terms"));
+    }
+
+    #[test]
+    fn turning_off_the_recent_list_stops_recording_and_clears_the_list() {
+        let mut settings = Settings::default();
+        settings.note_recent(Path::new("C:////Work////a.pdf"), 3, 1);
+        assert_eq!(settings.recents.len(), 1);
+
+        settings.keep_recent_files = false;
+        settings.note_recent(Path::new("C:////Work////b.pdf"), 4, 2);
+        assert_eq!(settings.recents.len(), 1, "nothing new is recorded");
+        assert_eq!(
+            settings.last_open_dir,
+            Some(PathBuf::from("C:////Work")),
+            "the open dialog still starts in the last folder"
+        );
+
+        settings.sanitise();
+        assert!(settings.recents.is_empty(), "a disabled list is cleared on load");
+    }
+
+    #[test]
+    fn accent_and_profile_preferences_round_trip_and_default() {
+        let settings = Settings::default();
+        assert_eq!(settings.accent, AccentChoice::Violet);
+        assert_eq!(settings.profile_name, "");
+        assert!(settings.keep_recent_files);
+
+        let mut edited = settings.clone();
+        edited.accent = AccentChoice::Teal;
+        edited.profile_name = "Rizky".to_string();
+        edited.keep_recent_files = false;
+        let text = serde_json::to_string(&edited).expect("json");
+        let back: Settings = serde_json::from_str(&text).expect("parse");
+        assert_eq!(back.accent, AccentChoice::Teal);
+        assert_eq!(back.profile_name, "Rizky");
+        assert!(!back.keep_recent_files);
+
+        // A file written before these fields existed still loads with defaults.
+        let old: Settings = serde_json::from_str("{}").expect("old settings");
+        assert_eq!(old.accent, AccentChoice::Violet);
+        assert!(old.keep_recent_files);
     }
 
     #[test]

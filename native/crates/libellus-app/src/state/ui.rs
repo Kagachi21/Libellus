@@ -1040,6 +1040,9 @@ pub struct StudioState {
     pub ai_answer: Option<String>,
     /// A transient message shown bottom-right; cleared by the next action.
     pub toast: Option<String>,
+    /// Certificates read from the Windows certificate store for the Security
+    /// panel, or the reason they could not be read. `None` means not loaded.
+    pub security_certs: Option<Result<Vec<libellus_certstore::StoreCertificate>, String>>,
 }
 
 impl StudioState {
@@ -1051,6 +1054,7 @@ impl StudioState {
             ai_question: String::new(),
             ai_answer: None,
             toast: None,
+            security_certs: None,
         }
     }
 }
@@ -1181,7 +1185,7 @@ impl UiState {
             crop_reset: false,
             crop_notice: None,
             comment_sort: SortKey::Page,
-            comment_author: String::new(),
+            comment_author: prefs.profile_name.trim().to_string(),
             comment_state: None,
             comment_edit_nm: None,
             comment_edit_author: String::new(),
@@ -1190,7 +1194,7 @@ impl UiState {
             annotate_kind: MarkKind::Note,
             annotate_colour: libellus_core::annot::Rgb::HIGHLIGHT_YELLOW.to_hex(),
             annotate_opacity: "0.4".to_string(),
-            annotate_author: String::new(),
+            annotate_author: prefs.profile_name.trim().to_string(),
             annotate_contents: String::new(),
             annotate_centre: true,
             annotate_rect: ["0".to_string(), "0".to_string(), "20".to_string(), "20".to_string()],

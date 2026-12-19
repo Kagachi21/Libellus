@@ -71,6 +71,14 @@ pub mod notifications;
 pub mod prefs;
 pub mod ui;
 
+/// An empty author field takes the local profile name; a non-empty field is
+/// the user's own edit and is left alone.
+fn fill_author(current: &mut String, profile_name: &str) {
+    if current.trim().is_empty() {
+        *current = profile_name.trim().to_string();
+    }
+}
+
 /// Whether a renderer is behind this window.
 #[derive(Debug, Clone, PartialEq)]
 pub enum RenderStatus {
@@ -486,6 +494,7 @@ impl AppState {
             pages.join(",")
         };
         self.ui.annotate_notice = None;
+        fill_author(&mut self.ui.annotate_author, &self.prefs.profile_name);
         self.ui.open_modal(Modal::Annotate, focus);
     }
 
@@ -508,6 +517,7 @@ impl AppState {
             .unwrap_or_default();
         self.ui.overlay.pages = pages.join(",");
         self.ui.overlay.notice = None;
+        fill_author(&mut self.ui.overlay.sign_name, &self.prefs.profile_name);
         self.ui.open_modal(Modal::Overlay, focus);
     }
 
@@ -1459,8 +1469,32 @@ impl AppState {
     /// Opens document tools and reads the inventory for the current section.
     pub fn open_document_tools(&mut self, focus: Option<egui::Id>) {
         self.ui.document_tools.notice = None;
+        fill_author(&mut self.ui.document_tools.sign_name, &self.prefs.profile_name);
         let _ = self.refresh_document_tools();
         self.ui.open_modal(Modal::DocumentTools, focus);
+    }
+
+    /// Reads the Windows certificate store for the Security panel.
+    ///
+    /// Certificates with a private key come first, then alphabetically by
+    /// subject. A store that cannot be read is kept as its reason so the panel
+    /// says why instead of showing an empty list.
+    pub fn refresh_security_certs(&mut self) {
+        let result = libellus_certstore::list_certificates().map(|mut certificates| {
+            certificates.sort_by(|left, right| {
+                right
+                    .has_private_key
+                    .cmp(&left.has_private_key)
+                    .then_with(|| {
+                        left.subject
+                            .to_lowercase()
+                            .cmp(&right.subject.to_lowercase())
+                    })
+                    .then_with(|| left.store.cmp(&right.store))
+            });
+            certificates
+        });
+        self.ui.studio.security_certs = Some(result);
     }
 
     /// Reads layers, bookmarks or fields from the first pinned source.
@@ -3927,6 +3961,7 @@ impl AppState {
                     // A mode that changes no visible surface is a dead control
                     // when the inspector was hidden.
                     self.ui.inspector_visible = true;
+                    fill_author(&mut self.ui.comment_author, &self.prefs.profile_name);
                     self.ui.mode = Mode::Comments;
                 }
             }
@@ -5794,6 +5829,62 @@ mod tests {
         let mut state = AppState::new(Settings::default());
         assert_eq!(state.run(CommandId::Notifications, None), CommandOutcome::Ran);
         assert_eq!(state.ui.modal, Some(Modal::Notifications));
+    }
+
+    #[test]
+    fn the_local_profile_name_seeds_blank_author_fields() {
+        let mut prefs = Settings::default();
+        prefs.profile_name = "Rizky".to_string();
+        let mut state = AppState::new(prefs);
+        assert_eq!(state.ui.comment_author, "Rizky");
+        assert_eq!(state.ui.annotate_author, "Rizky");
+
+        state.tabs.open(model("a.pdf", 3));
+        state.ui.annotate_author.clear();
+        state.open_annotate(None);
+        assert_eq!(state.ui.annotate_author, "Rizky");
+
+        state.ui.document_tools.sign_name.clear();
+        state.open_document_tools(None);
+        assert_eq!(state.ui.document_tools.sign_name, "Rizky");
+
+        state.ui.overlay.sign_name.clear();
+        state.open_overlay(None);
+        assert_eq!(state.ui.overlay.sign_name, "Rizky");
+
+        state.ui.comment_author.clear();
+        state.ui.mode = Mode::Pages;
+        state.run(CommandId::Comments, None);
+        assert_eq!(state.ui.comment_author, "Rizky");
+
+        // An author the user typed is their own edit and is left alone.
+        state.ui.annotate_author = "Budi".to_string();
+        state.open_annotate(None);
+        assert_eq!(state.ui.annotate_author, "Budi");
+    }
+
+    #[test]
+    fn the_security_panel_reads_the_windows_certificate_store_when_asked() {
+        let mut state = AppState::new(Settings::default());
+        assert!(state.ui.studio.security_certs.is_none());
+        state.refresh_security_certs();
+        #[cfg(windows)]
+        match state.ui.studio.security_certs.as_ref() {
+            Some(Ok(certificates)) => {
+                let keys: Vec<bool> = certificates
+                    .iter()
+                    .map(|certificate| certificate.has_private_key)
+                    .collect();
+                assert!(
+                    keys.windows(2).all(|pair| pair[0] >= pair[1]),
+                    "certificates with a private key come first"
+                );
+            }
+            Some(Err(reason)) => panic!("the store should be readable on Windows: {reason}"),
+            None => panic!("refresh must store a result"),
+        }
+        #[cfg(not(windows))]
+        assert!(matches!(state.ui.studio.security_certs, Some(Err(_))));
     }
 
     #[test]

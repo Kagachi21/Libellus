@@ -25,7 +25,7 @@ use crate::render::{job_thread, render_thread};
 #[cfg(not(target_arch = "wasm32"))]
 use std::sync::Arc;
 use crate::state::notifications::NoticeKind;
-use crate::state::prefs::{Settings, WindowGeometry};
+use crate::state::prefs::{AccentChoice, Settings, WindowGeometry};
 use crate::state::{AppState, CommandOutcome, EscapeOutcome};
 use crate::{theme, ui};
 
@@ -42,7 +42,7 @@ pub struct LibellusApp {
     job_worker: Option<JoinHandle<()>>,
     /// The last theme actually installed, so `apply` runs on a change rather than
     /// every frame.
-    applied: Option<(bool, bool)>,
+    applied: Option<(bool, bool, AccentChoice)>,
     /// The window's geometry as of the last frame, written to `settings.json` on
     /// save. Captured here because `save` is not given a context.
     geometry: Option<WindowGeometry>,
@@ -191,9 +191,13 @@ impl eframe::App for LibellusApp {
 
         let dark = theme::is_dark(self.state.prefs.theme);
         let reduced = self.state.prefs.reduced_motion;
-        if self.applied != Some((dark, reduced)) {
+        let accent = self.state.prefs.accent;
+        if self.applied != Some((dark, reduced, accent)) {
+            // The accent is installed before `apply` reads the palette, so the
+            // egui visuals and every later `palette(dark)` agree on one accent.
+            theme::set_accent(accent);
             theme::apply(ctx, self.state.prefs.theme, reduced);
-            self.applied = Some((dark, reduced));
+            self.applied = Some((dark, reduced, accent));
         }
 
         ui::show(ctx, &mut self.state, &mut self.viewer);

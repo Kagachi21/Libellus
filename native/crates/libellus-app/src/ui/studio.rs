@@ -431,7 +431,7 @@ fn topbar(ctx: &egui::Context, state: &mut AppState, dark: bool) {
                     ui.painter().text(
                         avatar.center(),
                         Align2::CENTER_CENTER,
-                        "L",
+                        format::initial(&state.prefs.profile_name),
                         FontId::proportional(15.0),
                         Color32::WHITE,
                     );
@@ -1781,7 +1781,7 @@ fn cloud_view(ui: &mut egui::Ui, state: &mut AppState, dark: bool) {
 fn settings_view(ui: &mut egui::Ui, state: &mut AppState, dark: bool) {
     let p = theme::palette(dark);
     let mut act: Option<Act> = None;
-    view_header(ui, &p, "⚙️ Pengaturan", "Tema, gerakan, dan tempat file disimpan");
+    view_header(ui, &p, "⚙️ Pengaturan", "Tema, tampilan, akun lokal, dan keamanan");
 
     let gap = 24.0;
     let avail = ui.available_width();
@@ -1831,9 +1831,9 @@ fn settings_view(ui: &mut egui::Ui, state: &mut AppState, dark: bool) {
                 ui.set_width(panel_w - 56.0);
                 match panel {
                     SettingsPanel::General => settings_general(ui, state, &p, &mut act),
-                    SettingsPanel::Account => settings_account(ui, &p),
+                    SettingsPanel::Account => settings_account(ui, state, &p, &mut act),
                     SettingsPanel::Appearance => settings_appearance(ui, state, &p),
-                    SettingsPanel::Security => settings_security(ui, &p),
+                    SettingsPanel::Security => settings_security(ui, state, &p, &mut act),
                     SettingsPanel::Shortcuts => settings_shortcuts(ui, &p),
                     SettingsPanel::About => settings_about(ui, &p),
                 }
@@ -1862,13 +1862,115 @@ fn setting_row(ui: &mut egui::Ui, p: &theme::Palette, title: &str, desc: &str, a
 fn settings_general(ui: &mut egui::Ui, state: &mut AppState, p: &theme::Palette, act: &mut Option<Act>) {
     ui.label(RichText::new("⚙️ Pengaturan Umum").size(20.0).strong().color(p.text));
     ui.add_space(16.0);
-    setting_row(ui, p, "Tema", "Mode terang atau gelap", |ui| {
-        let dark = theme::is_dark(state.prefs.theme);
-        if ui.selectable_label(!dark, "☀️ Terang").clicked() {
-            state.prefs.theme = crate::state::prefs::ThemeChoice::Light;
+    setting_row(ui, p, "Folder simpan terakhir", "Titik awal dialog Simpan berikutnya", |ui| {
+        match &state.prefs.last_save_dir {
+            Some(dir) => {
+                ui.label(RichText::new(dir.to_string_lossy().to_string()).size(12.0).color(p.text_muted));
+                if ui.button("Lupakan").clicked() {
+                    state.prefs.last_save_dir = None;
+                }
+            }
+            None => {
+                ui.label(RichText::new("Belum ada").size(12.0).color(p.text_faint));
+            }
         }
-        if ui.selectable_label(dark, "🌙 Gelap").clicked() {
-            state.prefs.theme = crate::state::prefs::ThemeChoice::Dark;
+    });
+    setting_row(ui, p, "Berkas terakhir", "Daftar file yang pernah dibuka", |ui| {
+        if !state.prefs.keep_recent_files {
+            ui.label(RichText::new("Tidak dicatat (lihat Keamanan)").size(12.0).color(p.text_faint));
+        } else if ui.button("Bersihkan daftar").clicked() {
+            state.prefs.recents.clear();
+            state.notify(NoticeKind::Info, "Daftar file terakhir dibersihkan.");
+            state.ui.studio.toast = Some("Daftar file terakhir dibersihkan.".to_string());
+        }
+    });
+    setting_row(ui, p, "Pintasan keyboard", "Daftar lengkap perintah dan tombolnya", |ui| {
+        if ui.button("Lihat pintasan").clicked() {
+            *act = Some(Act::Run(CommandId::Shortcuts));
+        }
+    });
+}
+
+fn settings_account(ui: &mut egui::Ui, state: &mut AppState, p: &theme::Palette, act: &mut Option<Act>) {
+    ui.label(RichText::new("👤 Akun").size(20.0).strong().color(p.text));
+    ui.add_space(16.0);
+    ui.horizontal(|ui| {
+        let (avatar, _) = ui.allocate_exact_size(Vec2::splat(64.0), Sense::hover());
+        ui.painter().circle_filled(avatar.center(), 32.0, p.accent);
+        ui.painter().text(
+            avatar.center(),
+            Align2::CENTER_CENTER,
+            format::initial(&state.prefs.profile_name),
+            FontId::proportional(24.0),
+            Color32::WHITE,
+        );
+        ui.add_space(8.0);
+        ui.vertical(|ui| {
+            let shown = state.prefs.profile_name.trim();
+            let title = if shown.is_empty() {
+                "Pengguna lokal".to_string()
+            } else {
+                shown.to_string()
+            };
+            ui.label(RichText::new(title).size(18.0).strong().color(p.text));
+            ui.label(
+                RichText::new("Tidak ada akun yang terhubung. Libellus bekerja sepenuhnya di perangkat ini.")
+                    .size(13.0)
+                    .color(p.text_muted),
+            );
+        });
+    });
+    ui.add_space(16.0);
+    setting_row(ui, p, "Nama tampilan", "Penulis default untuk komentar, markup, dan tanda tangan", |ui| {
+        ui.add(
+            egui::TextEdit::singleline(&mut state.prefs.profile_name)
+                .id(egui::Id::new("settings-profile-name"))
+                .desired_width(200.0)
+                .hint_text("Nama Anda"),
+        );
+    });
+    setting_row(ui, p, "Sinkronisasi", "Akun dan cloud", |ui| {
+        if ui.button("Koneksi & layanan").clicked() {
+            *act = Some(Act::Run(CommandId::Connections));
+        }
+    });
+}
+
+fn settings_appearance(ui: &mut egui::Ui, state: &mut AppState, p: &theme::Palette) {
+    ui.label(RichText::new("🎨 Tampilan").size(20.0).strong().color(p.text));
+    ui.add_space(16.0);
+    setting_row(ui, p, "Tema", "Terang, gelap, atau ikuti sistem", |ui| {
+        for (choice, label) in [
+            (crate::state::prefs::ThemeChoice::Light, "☀️ Terang"),
+            (crate::state::prefs::ThemeChoice::Dark, "🌙 Gelap"),
+            (crate::state::prefs::ThemeChoice::System, "🔄 Sistem"),
+        ] {
+            if ui.selectable_label(state.prefs.theme == choice, label).clicked() {
+                state.prefs.theme = choice;
+            }
+        }
+    });
+    if state.prefs.theme == crate::state::prefs::ThemeChoice::System {
+        ui.label(
+            RichText::new("Mode Sistem masih memakai tema terang sampai pengaturan OS dibaca.")
+                .size(12.0)
+                .color(p.text_faint),
+        );
+        ui.add_space(8.0);
+    }
+    let dark = theme::is_dark(state.prefs.theme);
+    setting_row(ui, p, "Warna aksen", "Warna utama aplikasi", |ui| {
+        for choice in crate::state::prefs::AccentChoice::ALL {
+            let colour = theme::accent_swatch(choice, dark);
+            let (rect, resp) = ui.allocate_exact_size(Vec2::splat(28.0), Sense::click());
+            ui.painter().circle_filled(rect.center(), 14.0, colour);
+            if state.prefs.accent == choice {
+                ui.painter()
+                    .circle_stroke(rect.center(), 15.0, Stroke::new(2.0, p.text));
+            }
+            if resp.on_hover_text(choice.label()).clicked() {
+                state.prefs.accent = choice;
+            }
         }
     });
     setting_row(ui, p, "Animasi", "Efek transisi halus", |ui| {
@@ -1877,73 +1979,86 @@ fn settings_general(ui: &mut egui::Ui, state: &mut AppState, p: &theme::Palette,
             state.prefs.reduced_motion = reduced;
         }
     });
-    setting_row(ui, p, "Berkas terakhir", "Daftar file yang pernah dibuka", |ui| {
-        if ui.button("Bersihkan daftar").clicked() {
-            state.prefs.recents.clear();
-            state.notify(NoticeKind::Info, "Daftar file terakhir dibersihkan.");
-            state.ui.studio.toast = Some("Daftar file terakhir dibersihkan.".to_string());
-        }
-    });
-    let _ = act;
 }
 
-fn settings_account(ui: &mut egui::Ui, p: &theme::Palette) {
-    ui.label(RichText::new("👤 Akun").size(20.0).strong().color(p.text));
-    ui.add_space(16.0);
-    ui.horizontal(|ui| {
-        let (avatar, _) = ui.allocate_exact_size(Vec2::splat(64.0), Sense::hover());
-        ui.painter().circle_filled(avatar.center(), 32.0, p.accent);
-        ui.painter().text(avatar.center(), Align2::CENTER_CENTER, "L", FontId::proportional(24.0), Color32::WHITE);
-        ui.add_space(8.0);
-        ui.vertical(|ui| {
-            ui.label(RichText::new("Pengguna lokal").size(18.0).strong().color(p.text));
-            ui.label(RichText::new("Tidak ada akun yang terhubung. Libellus bekerja sepenuhnya di perangkat ini.").size(13.0).color(p.text_muted));
-        });
-    });
-    ui.add_space(16.0);
-    setting_row(ui, p, "Sinkronisasi", "Akun dan cloud", |ui| {
-        ui.label(RichText::new("Tidak tersedia offline").size(12.0).color(p.text_faint));
-    });
-}
-
-fn settings_appearance(ui: &mut egui::Ui, state: &mut AppState, p: &theme::Palette) {
-    ui.label(RichText::new("🎨 Tampilan").size(20.0).strong().color(p.text));
-    ui.add_space(16.0);
-    setting_row(ui, p, "Tema", "Mode terang atau gelap", |ui| {
-        let dark = theme::is_dark(state.prefs.theme);
-        if ui.selectable_label(!dark, "☀️ Terang").clicked() {
-            state.prefs.theme = crate::state::prefs::ThemeChoice::Light;
-        }
-        if ui.selectable_label(dark, "🌙 Gelap").clicked() {
-            state.prefs.theme = crate::state::prefs::ThemeChoice::Dark;
-        }
-    });
-    setting_row(ui, p, "Warna aksen", "Warna utama aplikasi", |ui| {
-        for (colour, _name) in [
-            (Color32::from_rgb(0x6C, 0x5C, 0xE7), "Violet"),
-            (Color32::from_rgb(0x00, 0xB8, 0x94), "Teal"),
-            (Color32::from_rgb(0xE1, 0x70, 0x55), "Oranye"),
-            (Color32::from_rgb(0x09, 0x84, 0xE3), "Biru"),
-        ] {
-            let (rect, resp) = ui.allocate_exact_size(Vec2::splat(28.0), Sense::click());
-            ui.painter().circle_filled(rect.center(), 14.0, colour);
-            if colour == p.accent {
-                ui.painter().circle_stroke(rect.center(), 15.0, Stroke::new(2.0, p.text));
-            }
-            let _ = resp;
-        }
-    });
-}
-
-fn settings_security(ui: &mut egui::Ui, p: &theme::Palette) {
+fn settings_security(ui: &mut egui::Ui, state: &mut AppState, p: &theme::Palette, act: &mut Option<Act>) {
     ui.label(RichText::new("🔐 Keamanan").size(20.0).strong().color(p.text));
     ui.add_space(16.0);
-    info_card(
+    setting_row(
         ui,
         p,
-        "🔑",
-        "Enkripsi file",
-        "Enkripsi dan izin diatur per dokumen saat menyimpan. Lihat Keamanan untuk opsi per file.",
+        "Simpan daftar berkas terakhir",
+        "Matikan agar riwayat file tidak dicatat dan daftar yang ada dibersihkan",
+        |ui| {
+            let mut keep = state.prefs.keep_recent_files;
+            if ui.checkbox(&mut keep, "").changed() {
+                state.prefs.keep_recent_files = keep;
+                if !keep {
+                    state.prefs.recents.clear();
+                }
+            }
+        },
+    );
+    setting_row(ui, p, "Enkripsi per dokumen", "AES-256 dan izin diatur dari dialog Proteksi saat menyimpan", |ui| {
+        if ui.button("Buka Proteksi").clicked() {
+            *act = Some(Act::Protect);
+        }
+    });
+
+    ui.add_space(8.0);
+    ui.label(RichText::new("Sertifikat digital").strong().color(p.text));
+    ui.label(
+        RichText::new("Dibaca dari penyimpanan sertifikat Windows (CurrentUser\\MY dan LocalMachine\\MY). Kunci privat tidak pernah diekspor.")
+            .size(12.0)
+            .color(p.text_faint),
+    );
+    ui.add_space(8.0);
+    if state.ui.studio.security_certs.is_none() {
+        state.refresh_security_certs();
+    }
+    let certs = state.ui.studio.security_certs.clone();
+    match certs {
+        Some(Ok(certificates)) => {
+            let usable = certificates.iter().filter(|cert| cert.has_private_key).count();
+            ui.label(
+                RichText::new(format!(
+                    "{usable} sertifikat dengan kunci privat dari {} terbaca.",
+                    certificates.len()
+                ))
+                .size(13.0)
+                .color(p.text_muted),
+            );
+            for certificate in certificates
+                .iter()
+                .filter(|cert| cert.has_private_key)
+                .take(5)
+            {
+                ui.label(
+                    RichText::new(format!("• {}", certificate.label()))
+                        .size(12.0)
+                        .color(p.text),
+                );
+            }
+        }
+        Some(Err(reason)) => {
+            ui.label(RichText::new(reason).size(12.0).color(p.text_muted));
+        }
+        None => {}
+    }
+    ui.add_space(8.0);
+    ui.horizontal(|ui| {
+        if ui.button("Muat ulang").clicked() {
+            state.refresh_security_certs();
+        }
+        if ui.button("Buka Tanda Tangan").clicked() {
+            *act = Some(Act::DocTools(DocumentToolsSection::Sign));
+        }
+    });
+    ui.add_space(8.0);
+    ui.label(
+        RichText::new(libellus_certstore::CERTSTORE_LIMITATION)
+            .size(theme::TYPE_SMALL)
+            .color(p.text_faint),
     );
 }
 
