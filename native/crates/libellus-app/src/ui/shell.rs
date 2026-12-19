@@ -135,6 +135,7 @@ fn toolbar(ctx: &egui::Context, state: &mut AppState) {
                     CommandId::Annotate,
                     CommandId::Overlay,
                     CommandId::Tools,
+                    CommandId::Batch,
                     CommandId::DocumentTools,
                     CommandId::Connections,
                     CommandId::Comments,

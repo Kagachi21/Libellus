@@ -76,6 +76,7 @@ pub enum CommandId {
     Merge,
     Split,
     Compress,
+    Batch,
     Metadata,
     Sanitise,
     Tools,
@@ -93,7 +94,7 @@ pub enum CommandId {
 impl CommandId {
     /// Every id, so a test can prove the table is complete.
     #[allow(dead_code)]
-    pub const ALL: [CommandId; 57] = [
+    pub const ALL: [CommandId; 58] = [
         CommandId::Open,
         CommandId::Capture,
         CommandId::Scan,
@@ -139,6 +140,7 @@ impl CommandId {
         CommandId::Merge,
         CommandId::Split,
         CommandId::Compress,
+        CommandId::Batch,
         CommandId::Metadata,
         CommandId::Sanitise,
         CommandId::Tools,
@@ -413,7 +415,7 @@ impl CommandSpec {
 /// A `static` rather than a `const` so `spec` can return a reference into it: a
 /// `const` array is a value, and borrowing one yields a reference into a temporary
 /// that dies at the end of the expression.
-pub static COMMANDS: [CommandSpec; 57] = [
+pub static COMMANDS: [CommandSpec; 58] = [
     CommandSpec {
         id: CommandId::Open,
         label: "Open file",
@@ -801,6 +803,16 @@ pub static COMMANDS: [CommandSpec; 57] = [
         pending: None,
     },
     CommandSpec {
+        id: CommandId::Batch,
+        label: "Batch convert and compress",
+        category: Category::Tools,
+        shortcut: None,
+        // A batch works on files by path, so it needs no open document. The
+        // dialog seeds its list from the open tabs when there are any.
+        rule: Rule::Always,
+        pending: None,
+    },
+    CommandSpec {
         id: CommandId::Metadata,
         label: "Edit metadata",
         category: Category::Tools,
@@ -950,7 +962,12 @@ mod tests {
 
     #[test]
     fn the_platform_inputs_are_available_without_a_document() {
-        for id in [CommandId::Capture, CommandId::Scan, CommandId::ImportOffice] {
+        for id in [
+            CommandId::Capture,
+            CommandId::Scan,
+            CommandId::ImportOffice,
+            CommandId::Batch,
+        ] {
             let availability = spec(id).availability(&CommandContext::default());
             assert!(availability.is_enabled(), "{id:?} should be enabled");
             assert!(availability.arrives_with().is_none());
@@ -1025,6 +1042,7 @@ mod tests {
             CommandId::Merge,
             CommandId::Split,
             CommandId::Compress,
+            CommandId::Batch,
             CommandId::Metadata,
             CommandId::Sanitise,
             CommandId::Tools,

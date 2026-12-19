@@ -191,6 +191,21 @@ fn handle(
             export(renderer, events, id, &spec, &cancel);
             cancellations.remove(&id);
         }
+        Command::BatchConvert {
+            id,
+            index,
+            input,
+            format,
+            dpi,
+            out_dir,
+            cancel,
+        } => {
+            cancellations.insert(id, cancel.clone());
+            batch_convert(
+                renderer, events, id, index, &input, format, dpi, &out_dir, &cancel,
+            );
+            cancellations.remove(&id);
+        }
         Command::Shutdown | Command::Run { .. } | Command::Cancel { .. } => {}
     }
 }
@@ -300,6 +315,104 @@ fn export(
                 code: Some(error.code),
                 message: Some(error.user_message()),
                 payload: None,
+            });
+        }
+    }
+}
+
+/// FR-70: prepare one file of a batch convert.
+///
+/// The input is read and opened here because pdfium owns the document; the
+/// bytes are encoded through the same `export::job::prepare` a single export
+/// uses, so a batch conversion cannot drift from the dialog's writer. The
+/// worker writes nothing: the encoded file goes to the job thread as a
+/// `WriteExport`, and a failure is reported for this row alone. The source is
+/// left in the renderer's bounded document cache, where opening the same key
+/// again is a no-op, so a batch that includes an open document does not
+/// disturb the tab that is showing it.
+#[allow(clippy::too_many_arguments)]
+fn batch_convert(
+    renderer: &Renderer,
+    events: &EventSink,
+    id: libellus_core::JobId,
+    index: u32,
+    input: &std::path::Path,
+    format: libellus_core::export::job::ExportFormat,
+    dpi: u16,
+    out_dir: &std::path::Path,
+    cancel: &libellus_core::CancelToken,
+) {
+    let outcome = (|| -> Result<libellus_core::export::job::PreparedExport, CoreError> {
+        if cancel.should_stop() {
+            return Err(
+                CoreError::new(libellus_core::ErrorCode::Cancelled)
+                    .with_message("The batch was cancelled before this file started."),
+            );
+        }
+        let bytes = std::fs::read(input).map_err(|error| io_error(error, input))?;
+        let parsed = PdfCtx::from_bytes(&bytes, None)?;
+        let page_count = u32::try_from(parsed.page_count()).unwrap_or(u32::MAX);
+        if page_count == 0 {
+            return Err(CoreError::new(libellus_core::ErrorCode::EmptyPlan)
+                .with_message("The document has no pages, so there is nothing to export."));
+        }
+        let key = libellus_core::SourceKey::of_path(input);
+        renderer.open_source(key.clone(), &bytes, None)?;
+        let pages = (0..page_count)
+            .map(|page| {
+                libellus_core::export::job::ExportPage::new(
+                    key.clone(),
+                    page,
+                    libellus_core::geom::Rotation::R0,
+                )
+            })
+            .collect();
+        let stem = input
+            .file_stem()
+            .map(|stem| stem.to_string_lossy().into_owned())
+            .filter(|stem| !stem.is_empty())
+            .unwrap_or_else(|| "output".to_string());
+        let destination = out_dir.join(libellus_core::batch::output_name(
+            input,
+            format.extension(),
+        ));
+        let spec = libellus_core::export::job::ExportSpec {
+            format,
+            destination,
+            stem,
+            pages,
+            dpi,
+            jpeg_quality: 85,
+            policy: libellus_core::pdf::atomic::CollisionPolicy::KeepBoth,
+        };
+        let mut progress = |progress: libellus_core::Progress| {
+            let _ = events.send(Event::Progress {
+                progress: libellus_core::Progress { job: id, ..progress },
+            });
+        };
+        libellus_core::export::job::prepare(
+            renderer as &dyn TextProvider,
+            renderer as &dyn PageRasterizer,
+            &spec,
+            id,
+            cancel,
+            &mut progress,
+        )
+    })();
+    match outcome {
+        Ok(prepared) => {
+            let _ = events.send(Event::BatchPrepared {
+                job: id,
+                index,
+                files: std::sync::Arc::new(prepared.files),
+                note: prepared.note,
+            });
+        }
+        Err(error) => {
+            let _ = events.send(Event::BatchFailed {
+                job: id,
+                index,
+                message: error.user_message(),
             });
         }
     }

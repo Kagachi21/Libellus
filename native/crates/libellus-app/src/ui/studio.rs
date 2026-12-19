@@ -1123,6 +1123,7 @@ fn tool_categories() -> Vec<ToolCategory> {
                 ToolCard { icon: "➕", title: "Sisipkan Halaman", desc: "Dari PDF lain ke dokumen ini", act: || Act::Run(CommandId::InsertPages) },
                 ToolCard { icon: "✂️", title: "Crop Halaman", desc: "Ubah CropBox", act: || Act::Run(CommandId::CropPages) },
                 ToolCard { icon: "🗜️", title: "Kompres", desc: "Web/Office/Print ready", act: || Act::Tools(ToolKind::Compress) },
+                ToolCard { icon: "🗂️", title: "Batch Convert & Compress", desc: "Satu operasi untuk banyak file", act: || Act::Run(CommandId::Batch) },
                 ToolCard { icon: "🔖", title: "Bookmark", desc: "Daftar isi interaktif", act: || Act::DocTools(DocumentToolsSection::Bookmarks) },
                 ToolCard { icon: "📎", title: "Lampiran (Portfolio)", desc: "Tambah, daftar, ekstrak file terlampir", act: || Act::Run(CommandId::Attachments) },
                 ToolCard { icon: "🔗", title: "Tautan", desc: "Link halaman atau URL", act: || Act::DocTools(DocumentToolsSection::Links) },

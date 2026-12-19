@@ -24,7 +24,7 @@ use std::sync::Arc;
 use crate::annot::{AnnotationStore, CommentRecord};
 use crate::compare::Report as CompareReport;
 use crate::error::ErrorCode;
-use crate::export::job::{ExportFile, ExportSpec};
+use crate::export::job::{ExportFile, ExportFormat, ExportSpec};
 use crate::geom::{PdfRect, Rotation};
 use crate::pdf::metadata::InfoRead;
 use crate::plan::{AnnotFootprint, Uid};
@@ -122,10 +122,11 @@ pub enum RenderUnavailableReason {
 /// Work for the render thread or the job thread.
 ///
 /// Which thread a variant belongs to is decided by the caller: `Open`,
-/// `CloseSource`, `RenderPage`, `ExtractText`, `Search`, `Compare` and `Export` go to the
-/// render thread; `Run` and `Cancel` go to the job thread (`Cancel` reaches both,
-/// because an export is cancelled on the render thread and its final write is
-/// cancelled on the job thread); `Shutdown` goes to both.
+/// `CloseSource`, `RenderPage`, `ExtractText`, `Search`, `Compare`, `Export`
+/// and `BatchConvert` go to the render thread; `Run` and `Cancel` go to the
+/// job thread (`Cancel` reaches both, because an export is cancelled on the
+/// render thread and its final write is cancelled on the job thread);
+/// `Shutdown` goes to both.
 #[derive(Debug)]
 pub enum Command {
     // --- render thread ---------------------------------------------------
@@ -197,6 +198,24 @@ pub enum Command {
     Export {
         id: JobId,
         spec: ExportSpec,
+        cancel: CancelToken,
+    },
+    /// Prepares one file of a batch convert on the render thread (FR-70).
+    ///
+    /// The batch loop lives in the app: it sends one input at a time, forwards
+    /// the encoded bytes to the job thread as a `JobKind::WriteExport`, and
+    /// sends the next input after the write reports back. The worker still
+    /// writes nothing, so the split that keeps one pdfium owner and one atomic
+    /// byte writer is unchanged. `index` is the input's position in the batch
+    /// and is echoed on the reply, so a late reply is matched to its own row.
+    BatchConvert {
+        id: JobId,
+        index: u32,
+        input: PathBuf,
+        format: ExportFormat,
+        dpi: u16,
+        /// Folder the output file is named into, with `batch::output_name`.
+        out_dir: PathBuf,
         cancel: CancelToken,
     },
 
@@ -288,6 +307,20 @@ pub enum Event {
         files: Arc<Vec<ExportFile>>,
         pages: u32,
         note: Option<String>,
+    },
+    /// One batch input was converted and is ready for the job thread to write.
+    BatchPrepared {
+        job: JobId,
+        index: u32,
+        files: Arc<Vec<ExportFile>>,
+        note: Option<String>,
+    },
+    /// One batch input could not be converted. The batch is not over: the app
+    /// records this row and asks for the next input.
+    BatchFailed {
+        job: JobId,
+        index: u32,
+        message: String,
     },
 
     // --- searching -------------------------------------------------------

@@ -61,8 +61,8 @@ use crate::input::commands::{self, Availability, CommandContext, CommandId};
 use crate::state::notifications::{NoticeKind, NotificationCenter};
 use crate::state::prefs::Settings;
 use crate::state::ui::{
-    AssistantOperation, DocumentToolsSection, FindHit, MarkCapture, MarkKind, Modal, Mode,
-    OverlayKind, ToolKind, UiState, View,
+    AssistantOperation, BatchFileResult, DocumentToolsSection, FindHit, MarkCapture, MarkKind,
+    Modal, Mode, OverlayKind, ToolKind, UiState, View,
 };
 use crate::ui::dialogs::crop;
 use crate::ui::tabs::{StagedMarks, Tab, TabId, Tabs};
@@ -226,6 +226,24 @@ pub struct AppState {
     /// compressing. Read again when the job reports its written size, so the
     /// report compares the same document before and after.
     pending_compress: Option<u64>,
+    /// The batch in flight (FR-70). The app drives it one file at a time; the
+    /// rows it has collected live in `ui.batch.results` once the batch ends.
+    batch_run: Option<BatchRun>,
+}
+
+/// The batch in flight: which files remain, which one is being processed and
+/// what each finished file produced.
+#[derive(Debug)]
+struct BatchRun {
+    id: libellus_core::JobId,
+    op: libellus_core::batch::BatchOp,
+    inputs: Vec<PathBuf>,
+    out_dir: PathBuf,
+    /// Index of the next input to send.
+    next: usize,
+    /// Index of the input currently being prepared or written.
+    active: Option<usize>,
+    results: Vec<BatchFileResult>,
 }
 
 /// One queued insert. `pages` is `None` for every page of the source file;
@@ -259,6 +277,7 @@ impl AppState {
             compare_job: None,
             pending_insert: None,
             pending_compress: None,
+            batch_run: None,
         }
     }
 
@@ -2998,6 +3017,293 @@ impl AppState {
         Ok(())
     }
 
+    /// Prepares the Batch dialog (FR-70).
+    ///
+    /// The output folder follows the last folder used until the user edits it.
+    /// Opening the dialog while a batch runs keeps the rows that batch has
+    /// produced so far.
+    pub fn open_batch(&mut self, focus: Option<egui::Id>) {
+        if self.ui.batch.out_dir.trim().is_empty() {
+            let dir = self.tool_default_dir().join("batch");
+            self.ui.batch.out_dir = dir.to_string_lossy().into_owned();
+        }
+        if !self.ui.batch.running {
+            self.ui.batch.results.clear();
+            self.ui.batch.summary = None;
+        }
+        self.ui.batch.notice = None;
+        self.ui.open_modal(Modal::Batch, focus);
+    }
+
+    /// Appends the origin path of every open document to the batch's file list.
+    ///
+    /// Returns how many paths were added. A tab with no file on disk (a new
+    /// document, an extracted subset) has nothing to batch and is skipped, and
+    /// a path already listed is not added twice.
+    pub fn add_open_documents_to_batch(&mut self) -> usize {
+        let origins: Vec<String> = self
+            .tabs
+            .iter()
+            .filter_map(|tab| tab.origin())
+            .map(|path| path.to_string_lossy().into_owned())
+            .collect();
+        let mut existing: BTreeSet<String> = self
+            .ui
+            .batch
+            .inputs
+            .lines()
+            .map(|line| line.trim().to_string())
+            .filter(|line| !line.is_empty())
+            .collect();
+        let mut added = 0;
+        for origin in origins {
+            if existing.insert(origin.clone()) {
+                let inputs = &mut self.ui.batch.inputs;
+                if !inputs.is_empty() && !inputs.ends_with('\n') {
+                    inputs.push('\n');
+                }
+                inputs.push_str(&origin);
+                added += 1;
+            }
+        }
+        added
+    }
+
+    /// Queues the batch described by the Batch dialog (FR-70).
+    ///
+    /// Every refusal happens here, before a job exists. Input paths are not
+    /// checked against the filesystem: a missing or unreadable file is a
+    /// per-file result, which is exactly what a batch promises — one bad file
+    /// does not stop the rest.
+    pub fn queue_batch(&mut self) -> Result<(), String> {
+        if self.job.is_some() {
+            return Err("A job is already running. Wait for it to finish.".to_string());
+        }
+        let inputs: Vec<PathBuf> = self
+            .ui
+            .batch
+            .inputs
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .map(PathBuf::from)
+            .collect();
+        if inputs.is_empty() {
+            return Err("Add at least one PDF path, one per line.".to_string());
+        }
+        let out_dir = PathBuf::from(self.ui.batch.out_dir.trim());
+        if out_dir.as_os_str().is_empty() {
+            return Err("Type the output folder for the batch.".to_string());
+        }
+        if out_dir.is_file() {
+            return Err(format!(
+                "{} is a file, not a folder for the batch output.",
+                out_dir.display()
+            ));
+        }
+        let op = match self
+            .ui
+            .batch
+            .operation
+            .trim()
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "convert" => {
+                let format = ExportFormat::parse(&self.ui.batch.format)
+                    .ok_or_else(|| "Choose docx, xlsx, tiff or pptx.".to_string())?;
+                let dpi = Self::parse_dpi(&self.ui.batch.dpi)?;
+                libellus_core::batch::BatchOp::convert(format, dpi)?
+            }
+            "compress" => {
+                let preset = CompressPreset::parse(&self.ui.batch.preset)
+                    .ok_or_else(|| "Choose web, print or archive.".to_string())?;
+                let quality_text = self.ui.batch.quality.trim();
+                let image_quality = if quality_text.is_empty() {
+                    None
+                } else {
+                    let quality = quality_text.parse::<u8>().map_err(|_| {
+                        "Image quality must be a whole number from 1 to 100.".to_string()
+                    })?;
+                    Some(quality)
+                };
+                libellus_core::batch::BatchOp::compress(CompressSpec {
+                    preset,
+                    image_quality,
+                })?
+            }
+            _ => return Err("Choose convert or compress.".to_string()),
+        };
+
+        let id = libellus_core::JobId::next();
+        let cancel = CancelToken::new();
+        self.job = Some(RunningJob {
+            id,
+            cancel,
+            tab: None,
+            write_back: false,
+        });
+        self.batch_run = Some(BatchRun {
+            id,
+            op,
+            inputs,
+            out_dir,
+            next: 0,
+            active: None,
+            results: Vec::new(),
+        });
+        self.ui.batch.results.clear();
+        self.ui.batch.summary = None;
+        self.ui.batch.notice = None;
+        self.ui.batch.running = true;
+        self.advance_batch();
+        Ok(())
+    }
+
+    /// Sends the next batch file, or ends the batch when the queue is done or
+    /// the cancel token is set.
+    ///
+    /// Convert is prepared on the render thread (pdfium owns the document) and
+    /// written by the job thread; compress is a job-thread write. Either way the
+    /// next file is not sent until this one reports back, so cancel stops at a
+    /// file boundary and a failed file never takes the rest of the queue down.
+    fn advance_batch(&mut self) {
+        let Some(run) = self.batch_run.as_ref() else {
+            return;
+        };
+        let Some(running) = self.job.as_ref() else {
+            return;
+        };
+        let cancel = running.cancel.clone();
+        let id = run.id;
+        if cancel.is_cancelled() || run.next >= run.inputs.len() {
+            self.finish_batch();
+            return;
+        }
+        let index = run.next;
+        let input = run.inputs[index].clone();
+        let op = run.op;
+        let out_dir = run.out_dir.clone();
+        if let Some(run) = self.batch_run.as_mut() {
+            run.next += 1;
+            run.active = Some(index);
+        }
+        match op {
+            libellus_core::batch::BatchOp::Convert { format, dpi } => {
+                self.queue(Command::BatchConvert {
+                    id,
+                    index: index as u32,
+                    input,
+                    format,
+                    dpi,
+                    out_dir,
+                    cancel,
+                });
+            }
+            libellus_core::batch::BatchOp::Compress { spec } => {
+                let dest = out_dir.join(libellus_core::batch::output_name(&input, op.extension()));
+                self.queue(Command::Run {
+                    id,
+                    job: JobKind::BatchCompress { input, dest, spec },
+                    cancel,
+                });
+            }
+        }
+    }
+
+    /// Ends the batch in flight and reports its summary.
+    fn finish_batch(&mut self) {
+        let Some(run) = self.batch_run.take() else {
+            return;
+        };
+        let cancelled = self
+            .job
+            .as_ref()
+            .map(|running| running.cancel.is_cancelled())
+            .unwrap_or(false);
+        self.job = None;
+        self.ui.progress = None;
+        let total = run.inputs.len();
+        let succeeded = run.results.iter().filter(|result| result.ok).count();
+        let failed = run.results.len().saturating_sub(succeeded);
+        let summary = if cancelled {
+            format!(
+                "Batch cancelled: {} of {total} file(s) processed. Files already written were left in place.",
+                run.results.len()
+            )
+        } else if failed == 0 {
+            format!(
+                "Batch finished: {succeeded} of {total} file(s) written to {}.",
+                run.out_dir.display()
+            )
+        } else {
+            format!(
+                "Batch finished: {succeeded} of {total} file(s) succeeded, {failed} failed. Every input has a row in the Batch dialog."
+            )
+        };
+        self.ui.batch.running = false;
+        self.ui.batch.results = run.results;
+        self.ui.batch.summary = Some(summary.clone());
+        let kind = if cancelled || failed > 0 {
+            NoticeKind::Info
+        } else {
+            NoticeKind::Success
+        };
+        self.notify(kind, summary);
+    }
+
+    /// Records the file that just finished and asks for the next one.
+    ///
+    /// A file that completed is recorded even if cancel arrived while it was
+    /// writing — the output exists. A file that failed because the batch was
+    /// cancelled is not recorded as a failure; it simply never ran to completion.
+    fn finish_batch_file(
+        &mut self,
+        ok: bool,
+        code: Option<ErrorCode>,
+        message: Option<String>,
+        payload: Option<libellus_core::JobPayload>,
+    ) {
+        let cancelled = self
+            .job
+            .as_ref()
+            .map(|running| running.cancel.is_cancelled())
+            .unwrap_or(false)
+            || code == Some(ErrorCode::Cancelled);
+        if let Some(run) = self.batch_run.as_mut() {
+            let index = run.active.take();
+            if let Some(index) = index {
+                if let Some(input) = run.inputs.get(index).cloned() {
+                    if ok {
+                        let output = payload.and_then(|payload| payload.path);
+                        let message = message.unwrap_or_else(|| "Finished.".to_string());
+                        run.results.push(BatchFileResult {
+                            input,
+                            ok: true,
+                            output,
+                            message,
+                        });
+                    } else if !cancelled {
+                        let message = message.unwrap_or_else(|| {
+                            "The file could not be processed.".to_string()
+                        });
+                        run.results.push(BatchFileResult {
+                            input,
+                            ok: false,
+                            output: None,
+                            message,
+                        });
+                    }
+                }
+            }
+        }
+        if cancelled {
+            self.finish_batch();
+        } else {
+            self.advance_batch();
+        }
+    }
+
     fn queue_tool_job(&mut self, tab: Option<TabId>, job: JobKind) -> Result<(), String> {
         if self.job.is_some() {
             return Err("A job is already running. Wait for it to finish.".to_string());
@@ -4493,6 +4799,79 @@ impl AppState {
                     cancel,
                 });
             }
+            Event::BatchPrepared {
+                job,
+                index,
+                files,
+                note,
+            } => {
+                let expected = self
+                    .batch_run
+                    .as_ref()
+                    .filter(|run| run.id == job)
+                    .map(|run| run.active == Some(index as usize))
+                    .unwrap_or(false);
+                if !expected {
+                    return;
+                }
+                let Some(cancel) = self
+                    .job
+                    .as_ref()
+                    .filter(|running| running.id == job)
+                    .map(|running| running.cancel.clone())
+                else {
+                    return;
+                };
+                // The render worker prepared the bytes; the job worker writes
+                // them through the one atomic byte writer. Its `JobDone` is what
+                // records this row and asks for the next file.
+                self.queue(Command::Run {
+                    id: job,
+                    job: JobKind::WriteExport { files, note },
+                    cancel,
+                });
+            }
+            Event::BatchFailed {
+                job,
+                index,
+                message,
+            } => {
+                let expected = self
+                    .batch_run
+                    .as_ref()
+                    .filter(|run| run.id == job)
+                    .map(|run| run.active == Some(index as usize))
+                    .unwrap_or(false);
+                if !expected {
+                    return;
+                }
+                let cancelled = self
+                    .job
+                    .as_ref()
+                    .map(|running| running.cancel.is_cancelled())
+                    .unwrap_or(false);
+                let input = self
+                    .batch_run
+                    .as_ref()
+                    .and_then(|run| run.inputs.get(index as usize).cloned())
+                    .unwrap_or_default();
+                if let Some(run) = self.batch_run.as_mut() {
+                    run.active = None;
+                    if !cancelled {
+                        run.results.push(BatchFileResult {
+                            input,
+                            ok: false,
+                            output: None,
+                            message,
+                        });
+                    }
+                }
+                if cancelled {
+                    self.finish_batch();
+                } else {
+                    self.advance_batch();
+                }
+            }
             Event::Progress { progress } => {
                 if self.job.as_ref().map(|job| job.id) == Some(progress.job) {
                     self.ui.progress = Some(progress);
@@ -4506,6 +4885,10 @@ impl AppState {
                 payload,
             } => {
                 if self.job.as_ref().map(|running| running.id) != Some(job) {
+                    return;
+                }
+                if self.batch_run.as_ref().map(|run| run.id) == Some(job) {
+                    self.finish_batch_file(ok, code, message, payload);
                     return;
                 }
                 let running = self.job.take().expect("the id was matched above");
@@ -4999,6 +5382,7 @@ impl AppState {
             CommandId::Merge => self.open_tools(ToolKind::Merge, focus),
             CommandId::Split => self.open_tools(ToolKind::Split, focus),
             CommandId::Compress => self.open_tools(ToolKind::Compress, focus),
+            CommandId::Batch => self.open_batch(focus),
             CommandId::Metadata => self.open_tools(ToolKind::Metadata, focus),
             CommandId::Sanitise => self.open_tools(ToolKind::Sanitise, focus),
             CommandId::ImportImage => self.open_import(focus),
@@ -7742,5 +8126,218 @@ mod tests {
             }
             other => panic!("expected one save command, got {}", other.len()),
         }
+    }
+
+    #[test]
+    fn a_batch_convert_writes_each_file_before_asking_for_the_next() {
+        let mut state = state_with_a_document();
+        state.ui.batch.operation = "convert".to_string();
+        state.ui.batch.format = "docx".to_string();
+        state.ui.batch.dpi = "150".to_string();
+        state.ui.batch.inputs = "one.pdf\ntwo.pdf".to_string();
+        state.ui.batch.out_dir = "out".to_string();
+        state.queue_batch().expect("queue batch");
+        assert!(state.ui.batch.running);
+        assert!(state.job.is_some());
+
+        let commands = state.take_commands();
+        let Command::BatchConvert {
+            id,
+            index,
+            input,
+            format,
+            dpi,
+            out_dir,
+            ..
+        } = &commands[0]
+        else {
+            panic!("the first batch file did not go to the render worker");
+        };
+        let job = *id;
+        assert_eq!(*index, 0);
+        assert_eq!(input, &PathBuf::from("one.pdf"));
+        assert_eq!(*format, ExportFormat::Docx);
+        assert_eq!(*dpi, 150);
+        assert_eq!(out_dir, &PathBuf::from("out"));
+        assert_eq!(commands.len(), 1, "the second file waits for the first");
+
+        // The render worker prepares the first file; the app forwards the bytes
+        // to the job worker's single byte writer under the same job id.
+        let files = std::sync::Arc::new(vec![libellus_core::ExportFile {
+            path: PathBuf::from("out/one.docx"),
+            bytes: vec![1, 2, 3],
+            policy: CollisionPolicy::KeepBoth,
+        }]);
+        state.apply_event(Event::BatchPrepared {
+            job,
+            index: 0,
+            files,
+            note: Some("note".to_string()),
+        });
+        let commands = state.take_commands();
+        match commands.as_slice() {
+            [Command::Run {
+                id,
+                job: JobKind::WriteExport { .. },
+                ..
+            }] => assert_eq!(*id, job),
+            other => panic!("expected one write command, got {}", other.len()),
+        }
+
+        // The write reports back; the next input is requested.
+        state.apply_event(Event::JobDone {
+            job,
+            ok: true,
+            code: None,
+            message: Some("Exported out/one.docx. note".to_string()),
+            payload: Some(libellus_core::JobPayload {
+                path: Some(PathBuf::from("out/one.docx")),
+                bytes: None,
+                pages: Some(1),
+            }),
+        });
+        let commands = state.take_commands();
+        let Command::BatchConvert { index, input, .. } = &commands[0] else {
+            panic!("the second batch file was not requested");
+        };
+        assert_eq!(*index, 1);
+        assert_eq!(input, &PathBuf::from("two.pdf"));
+
+        // The second file fails on the render worker. The batch is over, the
+        // slot is free and both inputs have a row.
+        state.apply_event(Event::BatchFailed {
+            job,
+            index: 1,
+            message: "The PDF could not be opened.".to_string(),
+        });
+        assert!(state.job.is_none());
+        assert!(!state.ui.batch.running);
+        let results = &state.ui.batch.results;
+        assert_eq!(results.len(), 2);
+        assert!(results[0].ok);
+        assert_eq!(results[0].output, Some(PathBuf::from("out/one.docx")));
+        assert!(!results[1].ok);
+        assert_eq!(results[1].input, PathBuf::from("two.pdf"));
+        assert_eq!(results[1].message, "The PDF could not be opened.");
+        assert!(
+            state
+                .ui
+                .batch
+                .summary
+                .as_deref()
+                .unwrap_or("")
+                .contains("1 of 2"),
+            "the summary counts the failure"
+        );
+    }
+
+    #[test]
+    fn a_batch_compress_cancelled_mid_file_records_it_and_never_starts_the_next() {
+        let mut state = state_with_a_document();
+        state.ui.batch.operation = "compress".to_string();
+        state.ui.batch.preset = "web".to_string();
+        state.ui.batch.quality = "60".to_string();
+        state.ui.batch.inputs = "a.pdf\nb.pdf".to_string();
+        state.ui.batch.out_dir = "out".to_string();
+        state.queue_batch().expect("queue batch");
+
+        let commands = state.take_commands();
+        let Command::Run {
+            id,
+            job: JobKind::BatchCompress { input, dest, spec },
+            ..
+        } = &commands[0]
+        else {
+            panic!("the first compress file did not go to the job worker");
+        };
+        let job = *id;
+        assert_eq!(input, &PathBuf::from("a.pdf"));
+        assert_eq!(dest, &PathBuf::from("out/a.pdf"));
+        assert_eq!(spec.preset, CompressPreset::Web);
+        assert_eq!(spec.image_quality, Some(60));
+
+        // Cancel while the first file is writing. The file that completed is
+        // recorded (its output exists); the second is never queued.
+        state.cancel_job();
+        let _ = state.take_commands();
+        state.apply_event(Event::JobDone {
+            job,
+            ok: true,
+            code: None,
+            message: Some("Compressed to out/a.pdf (web preset, quality 60).".to_string()),
+            payload: Some(libellus_core::JobPayload {
+                path: Some(PathBuf::from("out/a.pdf")),
+                bytes: Some(100),
+                pages: Some(2),
+            }),
+        });
+        assert!(state.job.is_none());
+        assert!(!state.ui.batch.running);
+        assert_eq!(state.ui.batch.results.len(), 1);
+        assert!(state.ui.batch.results[0].ok);
+        assert!(
+            state
+                .ui
+                .batch
+                .summary
+                .as_deref()
+                .unwrap_or("")
+                .contains("cancelled"),
+            "a cancelled batch says so"
+        );
+        assert!(state.take_commands().is_empty(), "the second file was never queued");
+    }
+
+    #[test]
+    fn a_batch_refuses_before_a_job_exists() {
+        let mut state = state_with_a_document();
+        state.ui.batch.inputs = "  \n".to_string();
+        state.ui.batch.out_dir = "out".to_string();
+        assert_eq!(
+            state.queue_batch().err().as_deref(),
+            Some("Add at least one PDF path, one per line.")
+        );
+        assert!(state.job.is_none());
+
+        state.ui.batch.inputs = "a.pdf".to_string();
+        state.ui.batch.operation = "convert".to_string();
+        state.ui.batch.format = "txt".to_string();
+        state.ui.batch.dpi = "150".to_string();
+        assert_eq!(
+            state.queue_batch().err().as_deref(),
+            Some("The batch converter has no writer for Plain text.")
+        );
+        assert!(state.job.is_none());
+
+        state.ui.batch.format = "docx".to_string();
+        state.ui.batch.dpi = "20".to_string();
+        assert!(state.queue_batch().is_err());
+        assert!(state.job.is_none());
+
+        state.ui.batch.operation = "compress".to_string();
+        state.ui.batch.preset = "fast".to_string();
+        assert_eq!(
+            state.queue_batch().err().as_deref(),
+            Some("Choose web, print or archive.")
+        );
+        assert!(state.job.is_none());
+        assert!(state.take_commands().is_empty());
+    }
+
+    #[test]
+    fn open_documents_are_added_to_the_batch_once() {
+        let mut state = state_with_a_document();
+        state
+            .active_tab_mut()
+            .unwrap()
+            .set_origin(PathBuf::from("C:/docs/a.pdf"));
+        assert_eq!(state.add_open_documents_to_batch(), 1);
+        assert_eq!(state.ui.batch.inputs, "C:/docs/a.pdf");
+        assert_eq!(
+            state.add_open_documents_to_batch(),
+            0,
+            "a path already listed is not added twice"
+        );
+        assert_eq!(state.ui.batch.inputs, "C:/docs/a.pdf");
     }
 }

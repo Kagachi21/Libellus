@@ -18,6 +18,7 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
+use crate::compress::CompressSpec;
 use crate::export::job::ExportFile;
 use crate::import::office::OfficeFormat;
 use crate::pdf::atomic::CollisionPolicy;
@@ -365,6 +366,19 @@ pub enum JobKind {
         policy: CollisionPolicy,
         work_root: PathBuf,
     },
+    /// FR-70: one file of a batch compress.
+    ///
+    /// The app drives the batch one file per job, so a file that fails is
+    /// recorded and the next still runs. The worker opens `input`, builds the
+    /// one-source plan and writes `dest` through the single write path with
+    /// `spec` in the materialisation; `dest` is the full output path the app
+    /// derived with `batch::output_name`, and the write keeps an existing file
+    /// under a new name instead of overwriting it.
+    BatchCompress {
+        input: PathBuf,
+        dest: PathBuf,
+        spec: CompressSpec,
+    },
     // Work that is designed but not yet expressible as a variant. Listed here so
     // a later batch extends this enum rather than inventing a second job type:
     //
@@ -388,6 +402,7 @@ impl JobKind {
             // The converter is reading the Office file for most of the run and
             // writing its PDF at the end; the first phase is the honest one.
             JobKind::OfficeToPdf { .. } => Phase::Reading,
+            JobKind::BatchCompress { .. } => Phase::Reading,
         }
     }
 
@@ -408,6 +423,8 @@ impl JobKind {
             JobKind::WriteExport { files, .. } => files.len() as u32,
             // The page count is only known after the converter finishes.
             JobKind::OfficeToPdf { .. } => 0,
+            // The page count is only known after the input opens.
+            JobKind::BatchCompress { .. } => 0,
         }
     }
 }

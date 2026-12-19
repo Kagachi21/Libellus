@@ -10,6 +10,8 @@
 //! control that opened an overlay gets focus back when it closes — and a rule
 //! implemented per dialog is a rule that is right in some of them.
 
+use std::path::PathBuf;
+
 use eframe::egui;
 use libellus_core::annot::SortKey;
 use libellus_core::geom::PdfRect;
@@ -1051,6 +1053,69 @@ impl ExportForm {
     }
 }
 
+/// One row of the Batch dialog's result list (FR-70).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BatchFileResult {
+    pub input: PathBuf,
+    pub ok: bool,
+    /// The path actually written, when the file succeeded.
+    pub output: Option<PathBuf>,
+    /// The worker's sentence, or the render worker's refusal.
+    pub message: String,
+}
+
+/// Fields for the Batch dialog (FR-70).
+///
+/// `inputs` is one path per line because the shell has no native multi-file
+/// picker; "Add open documents" fills it from the open tabs' origins. Values
+/// stay strings until submission, like every other tool form, so a half-typed
+/// DPI or quality is still an edit in progress.
+#[derive(Debug, Clone)]
+pub struct BatchForm {
+    /// `convert` or `compress`, the same spellings the operation parser takes.
+    pub operation: String,
+    /// Convert format: docx, xlsx, tiff or pptx.
+    pub format: String,
+    pub dpi: String,
+    /// Compress preset: web, print or archive.
+    pub preset: String,
+    /// Optional image quality, 1-100; empty keeps the preset's default.
+    pub quality: String,
+    /// One input path per line.
+    pub inputs: String,
+    pub out_dir: String,
+    /// Rows from the last or current batch, in input order.
+    pub results: Vec<BatchFileResult>,
+    /// The completion line once the batch has finished.
+    pub summary: Option<String>,
+    /// True while the batch in `AppState::batch_run` is in flight.
+    pub running: bool,
+    /// A refusal from the form, shown in the dialog.
+    pub notice: Option<String>,
+}
+
+impl BatchForm {
+    pub fn new() -> Self {
+        Self {
+            operation: "convert".to_string(),
+            format: libellus_core::export::job::ExportFormat::Docx
+                .as_str()
+                .to_string(),
+            dpi: libellus_core::limits::DEFAULT_EXPORT_DPI.to_string(),
+            preset: libellus_core::compress::CompressPreset::Web
+                .as_str()
+                .to_string(),
+            quality: String::new(),
+            inputs: String::new(),
+            out_dir: String::new(),
+            results: Vec::new(),
+            summary: None,
+            running: false,
+            notice: None,
+        }
+    }
+}
+
 /// The overlays the shell can mount.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Modal {
@@ -1097,6 +1162,8 @@ pub enum Modal {
     Scan,
     /// Text, raster and Office exports through the one export job model.
     Export,
+    /// Batch convert and compress across a list of files (FR-70).
+    Batch,
     /// Imposition to a print-ready PDF. The OS print dialog is a handoff, not
     /// a driver this application owns.
     Print,
@@ -1305,6 +1372,8 @@ pub struct UiState {
     pub capture: CaptureForm,
     pub scan: ScanForm,
     pub export: ExportForm,
+    /// The Batch dialog's fields, rows and running state (FR-70).
+    pub batch: BatchForm,
     /// The session's notification log behind the topbar bell.
     pub notifications: NotificationCenter,
     pub print: PrintForm,
@@ -1382,6 +1451,7 @@ impl UiState {
             capture: CaptureForm::new(),
             scan: ScanForm::new(),
             export: ExportForm::new(),
+            batch: BatchForm::new(),
             notifications: NotificationCenter::default(),
             print: PrintForm::new(),
             preflight: PreflightForm::new(),

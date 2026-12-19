@@ -44,6 +44,7 @@
 pub mod ai;
 pub mod annot;
 pub mod background;
+pub mod batch;
 pub mod color;
 pub mod compare;
 pub mod compress;
@@ -99,6 +100,7 @@ pub use ai::{
     LexiconBackend, ModelPack, PageText, SummaryReport, TranslateReport, AI_LIMITATION,
 };
 pub use annot::{import_source, AnnotKind, Annotation, AnnotationId, AnnotationStore, ImportReport};
+pub use batch::{BatchOp, BATCH_CONVERT_FORMATS, BATCH_LIMITATION};
 pub use color::Rgb;
 pub use compare::{
     compare as compare_documents, PageReport as ComparePage, Report as CompareReport,

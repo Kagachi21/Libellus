@@ -140,6 +140,9 @@ fn execute(
         } => office_to_pdf_job(
             job_id, input, *format, converter, output, *policy, work_root, cancel, events,
         ),
+        JobKind::BatchCompress { input, dest, spec } => {
+            batch_compress(job_id, input, dest, *spec, cancel, events)
+        }
         // The other job kinds have no surface that constructs them. `SaveWith`
         // carries compression and sanitising, so they do not need their own
         // write path here.
@@ -384,6 +387,93 @@ fn office_to_pdf_job(
         code: None,
         message: Some(message),
         payload: Some(payload(&outcome.written, report.pages)),
+    }
+}
+
+/// FR-70: compress one file of a batch.
+///
+/// The source is pinned and parsed here rather than on the UI thread, so a large
+/// input never blocks a frame. The write goes through `write_document` with the
+/// same `CompressSpec` the Tools dialog uses, and `KeepBoth` leaves an existing
+/// destination under a new name.
+fn batch_compress(
+    job_id: JobId,
+    input: &std::path::Path,
+    dest: &std::path::Path,
+    spec: libellus_core::compress::CompressSpec,
+    cancel: &CancelToken,
+    events: &EventSink,
+) -> Event {
+    if cancel.should_stop() {
+        return cancelled(job_id, "The batch was cancelled before this file started.");
+    }
+    let outcome = (|| -> Result<(std::path::PathBuf, Option<u64>, u32, String), CoreError> {
+        let mut store = SourceStore::new(crate::format::source_cache_dir());
+        let opened = store.open(input)?;
+        let bytes = store.read_bytes(&opened.key)?;
+        let parsed = libellus_core::pdf::PdfCtx::from_bytes(&bytes, None)?;
+        let page_count = u32::try_from(parsed.page_count()).unwrap_or(u32::MAX);
+        let source = libellus_core::source::SourceRef::new(
+            opened.key.clone(),
+            input.to_path_buf(),
+            page_count,
+        );
+        let model = libellus_core::plan::identity(&[source]);
+        let materialisation = Materialisation {
+            compress: Some(spec),
+            ..Materialisation::default()
+        };
+        let mut progress = |progress: Progress| {
+            let _ = events.send(Event::Progress {
+                progress: Progress {
+                    job: job_id,
+                    ..progress
+                },
+            });
+        };
+        progress(Progress::new(job_id, Phase::Writing, 0, page_count.max(1)));
+        let written = write_document(
+            &model,
+            &mut store,
+            dest,
+            CollisionPolicy::KeepBoth,
+            cancel,
+            &mut progress,
+            &materialisation,
+        )?;
+        let note = match materialisation.compress_reports.borrow().first() {
+            Some(report) => format!(
+                "{} preset, quality {}, {} image(s) re-encoded, {} downsampled",
+                report.preset,
+                report.quality,
+                report.images_reencoded,
+                report.images_downsampled
+            ),
+            None => format!("{} preset", spec.preset.as_str()),
+        };
+        let (path, size) = match written {
+            Some(written) => {
+                let size = std::fs::metadata(&written.path).map(|meta| meta.len()).ok();
+                (written.path, size)
+            }
+            None => (dest.to_path_buf(), None),
+        };
+        progress(Progress::new(job_id, Phase::Writing, page_count, page_count.max(1)));
+        Ok((path, size, page_count, note))
+    })();
+    match outcome {
+        Ok((path, bytes, pages, note)) => Event::JobDone {
+            job: job_id,
+            ok: true,
+            code: None,
+            message: Some(format!("Compressed to {} ({note}).", path.display())),
+            payload: Some(JobPayload {
+                path: Some(path),
+                bytes,
+                pages: Some(pages),
+            }),
+        },
+        Err(error) => failed(job_id, &error),
     }
 }
 

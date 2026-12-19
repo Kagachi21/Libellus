@@ -23,6 +23,7 @@ use crate::theme;
 pub mod annotate;
 pub mod assistant;
 pub mod attachments;
+pub mod batch;
 pub mod capture;
 pub mod connections;
 pub mod compare;
@@ -130,6 +131,10 @@ pub fn show(ctx: &egui::Context, state: &mut AppState) {
             "Export",
             "Text, raster and Office files are encoded on the render worker and written by one job.",
         ),
+        Modal::Batch => (
+            "Batch convert and compress",
+            "One operation across a list of files. Each input gets its own result row; a failed file does not stop the rest.",
+        ),
         Modal::Print => (
             "Print",
             "Impose pages onto sheets and write a print-ready PDF. The operating system's print dialog is the handoff.",
@@ -196,6 +201,7 @@ pub fn show(ctx: &egui::Context, state: &mut AppState) {
                 Modal::Notifications => notifications::show(ui, state),
                 Modal::Scan => scan::show(ui, state),
                 Modal::Export => convert::show(ui, state),
+                Modal::Batch => batch::show(ui, state),
                 Modal::Print => print::show(ui, state),
                 Modal::Preflight => preflight::show(ui, state),
                 Modal::Compare => compare::show(ui, state),
