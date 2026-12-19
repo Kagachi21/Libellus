@@ -318,12 +318,14 @@ mod tests {
 
     #[test]
     fn enabled_commands_sort_above_disabled_ones() {
-        let context = with_document();
+        // No document open, so every document command is disabled and the list
+        // has both groups to sort.
+        let context = CommandContext::default();
         let matched = rows(&context, "");
         let first_disabled = matched
             .iter()
             .position(|row| !row.availability.is_enabled())
-            .expect("some command is pending in this build");
+            .expect("some command needs a document in this build");
         assert!(
             matched[..first_disabled]
                 .iter()
@@ -336,16 +338,16 @@ mod tests {
     fn a_disabled_row_carries_the_reason_it_will_show() {
         let context = with_document();
         let matched = rows(&context, "");
-        let ocr = matched
+        let delete = matched
             .iter()
-            .find(|row| row.id == CommandId::Ocr)
-            .expect("OCR is registered");
-        assert!(!ocr.availability.is_enabled());
-        assert!(ocr
+            .find(|row| row.id == CommandId::DeletePages)
+            .expect("Delete pages is registered");
+        assert!(!delete.availability.is_enabled());
+        assert!(delete
             .availability
             .message()
             .expect("a reason")
-            .contains("T-44"));
+            .contains("Select at least one page"));
     }
 
     #[test]

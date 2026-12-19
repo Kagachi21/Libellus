@@ -379,10 +379,10 @@ pub enum JobKind {
         dest: PathBuf,
         spec: CompressSpec,
     },
-    // Work that is designed but not yet expressible as a variant. Listed here so
-    // a later batch extends this enum rather than inventing a second job type:
-    //
-    // - **OCR** — `{ dest, langs, dpi, pages, model }`, behind a build feature.
+    // OCR does not add a variant here: `Command::OcrPrepare` produces the
+    // fitted layer specs on the render thread and the app writes them through
+    // `SaveWith` with `Materialisation.ocr_layers`, so the single write path
+    // still owns the file.
 }
 
 impl JobKind {

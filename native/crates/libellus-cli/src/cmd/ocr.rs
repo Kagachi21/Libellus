@@ -2,14 +2,14 @@
 //! and FR-108.
 //!
 //! `--recognize` rasterises one page through the renderer's `PageRasterizer`
-//! seam, loads a local pack through core and hands word boxes to the same text
-//! layer writer `--rebuild-font` uses. This build has no pixel recogniser
-//! linked in, so the engine refuses with an actionable reason and no file is
-//! written. `--detect` and `--rebuild-font` read characters and boxes already
-//! in the page through `TextProvider`: the first suggests a language and
-//! prints its evidence, the second fits a substitute face and writes the `Tr 3`
-//! layer. Both reports come from the write path rather than being assembled
-//! here.
+//! seam, loads a local glyph pack through core's template recogniser and hands
+//! the word boxes to the same text layer writer `--rebuild-font` uses. Nothing
+//! is downloaded: a pack is a directory the user imported, and a missing or
+//! corrupt pack is reported with the paths searched before any pixel is read.
+//! `--detect` and `--rebuild-font` read characters and boxes already in the
+//! page through `TextProvider`: the first suggests a language and prints its
+//! evidence, the second fits a substitute face and writes the `Tr 3` layer.
+//! Both reports come from the write path rather than being assembled here.
 
 use libellus_core::font_subset::FontFace;
 use libellus_core::job::{CancelToken, JobId};

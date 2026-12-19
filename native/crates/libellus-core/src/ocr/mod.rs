@@ -27,8 +27,8 @@ pub mod text_layer;
 
 pub use detect::{detect, LanguageScore, LanguageSuggestion, ScriptCount, DETECT_LIMITATION};
 pub use engine::{
-    load_for_language, pack_root_hint, OcrEngine, OcrLine, StubOcrEngine, OCR_ENGINE_LIMITATION,
-    RECOGNITION_UNAVAILABLE,
+    load_for_language, load_for_languages, pack_root_hint, GlyphOcrEngine, OcrEngine, OcrLine,
+    OCR_ENGINE_LIMITATION, OCR_QUALITY_CAVEAT,
 };
 pub use fontfit::{
     fit_and_write, materialise, FontFitReport, OcrLayerSpec, FONT_FIT_LIMITATION,

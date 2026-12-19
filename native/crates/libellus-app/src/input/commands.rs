@@ -842,10 +842,7 @@ pub static COMMANDS: [CommandSpec; 58] = [
         category: Category::Tools,
         shortcut: None,
         rule: Rule::NeedsDocument,
-        pending: Some(Pending {
-            reason: "OCR arrives with the text-layer work.",
-            task: "T-44",
-        }),
+        pending: None,
     },
     CommandSpec {
         id: CommandId::ImportImage,
@@ -1043,6 +1040,7 @@ mod tests {
             CommandId::Split,
             CommandId::Compress,
             CommandId::Batch,
+            CommandId::Ocr,
             CommandId::Metadata,
             CommandId::Sanitise,
             CommandId::Tools,
@@ -1064,21 +1062,19 @@ mod tests {
     }
 
     #[test]
-    fn a_command_with_no_surface_names_the_task_that_brings_it() {
-        // A selection, so the page commands get past their own rule and report the
-        // missing surface instead of the missing selection.
-        let context = CommandContext {
-            has_page_selection: true,
-            ..open_document()
-        };
-        for id in [CommandId::Ocr] {
-            let availability = spec(id).availability(&context);
-            assert!(!availability.is_enabled(), "{id:?} must not be enabled");
-            assert!(
-                availability.arrives_with().is_some(),
-                "{id:?} must name the task that brings it"
-            );
-        }
+    fn every_command_in_this_build_has_a_surface() {
+        // A command with no surface yet carries `pending: Some` naming the task
+        // that brings it, and the palette shows that sentence under the row.
+        // This build has none pending: every registered command has a surface.
+        let pending: Vec<CommandId> = COMMANDS
+            .iter()
+            .filter(|command| command.pending.is_some())
+            .map(|command| command.id)
+            .collect();
+        assert!(
+            pending.is_empty(),
+            "these commands have no surface yet: {pending:?}"
+        );
     }
 
     #[test]

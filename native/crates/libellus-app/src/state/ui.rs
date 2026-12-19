@@ -1116,6 +1116,55 @@ impl BatchForm {
     }
 }
 
+/// Fields for the OCR dialog (FR-15…FR-19, FR-107, FR-108).
+///
+/// Language codes are a comma-separated list because the engine loads and
+/// merges one local pack per code; a blank page list means "pages with no text
+/// layer", which the render worker resolves before it reads any pixels. Every
+/// value stays a string until submission, like every other tool form.
+#[derive(Debug, Clone)]
+pub struct OcrForm {
+    /// Comma- or space-separated language codes, e.g. `en, id`.
+    pub languages: String,
+    /// 1-based page list; blank means pages that have no text layer yet.
+    pub pages: String,
+    pub dpi: String,
+    /// Folder holding imported language packs; blank searches the defaults.
+    pub pack_root: String,
+    /// Substitute face name written into `/BaseFont`.
+    pub font_name: String,
+    /// TrueType file for the invisible layer's substitute face.
+    pub font_path: String,
+    /// True writes render mode 0 so the layer is visible for alignment checks.
+    pub show_layer: bool,
+    /// Output copy written through the single write path.
+    pub output: String,
+    /// True while the recognition pass and its write are in flight.
+    pub running: bool,
+    /// What the render worker reported about the pass, while it runs.
+    pub status: Option<String>,
+    /// A refusal from the form or the worker, shown in the dialog.
+    pub notice: Option<String>,
+}
+
+impl OcrForm {
+    pub fn new() -> Self {
+        Self {
+            languages: "en".to_string(),
+            pages: String::new(),
+            dpi: libellus_core::limits::DEFAULT_OCR_DPI.to_string(),
+            pack_root: String::new(),
+            font_name: "OCR".to_string(),
+            font_path: String::new(),
+            show_layer: false,
+            output: String::new(),
+            running: false,
+            status: None,
+            notice: None,
+        }
+    }
+}
+
 /// The overlays the shell can mount.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Modal {
@@ -1164,6 +1213,9 @@ pub enum Modal {
     Export,
     /// Batch convert and compress across a list of files (FR-70).
     Batch,
+    /// Make a scanned document searchable with a local language pack
+    /// (FR-15…FR-19, FR-108).
+    Ocr,
     /// Imposition to a print-ready PDF. The OS print dialog is a handoff, not
     /// a driver this application owns.
     Print,
@@ -1374,6 +1426,8 @@ pub struct UiState {
     pub export: ExportForm,
     /// The Batch dialog's fields, rows and running state (FR-70).
     pub batch: BatchForm,
+    /// The OCR dialog's fields and running state (FR-15…FR-19, FR-108).
+    pub ocr: OcrForm,
     /// The session's notification log behind the topbar bell.
     pub notifications: NotificationCenter,
     pub print: PrintForm,
@@ -1452,6 +1506,7 @@ impl UiState {
             scan: ScanForm::new(),
             export: ExportForm::new(),
             batch: BatchForm::new(),
+            ocr: OcrForm::new(),
             notifications: NotificationCenter::default(),
             print: PrintForm::new(),
             preflight: PreflightForm::new(),

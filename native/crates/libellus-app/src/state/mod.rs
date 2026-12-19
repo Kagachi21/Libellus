@@ -226,6 +226,10 @@ pub struct AppState {
     /// compressing. Read again when the job reports its written size, so the
     /// report compares the same document before and after.
     pending_compress: Option<u64>,
+    /// Destination of the OCR copy in flight. The render worker sends the
+    /// fitted layer specs in `Event::OcrPrepared`; this is the path the job
+    /// thread writes them to, and it is cleared when `JobDone` arrives.
+    pending_ocr: Option<PathBuf>,
     /// The batch in flight (FR-70). The app drives it one file at a time; the
     /// rows it has collected live in `ui.batch.results` once the batch ends.
     batch_run: Option<BatchRun>,
@@ -277,6 +281,7 @@ impl AppState {
             compare_job: None,
             pending_insert: None,
             pending_compress: None,
+            pending_ocr: None,
             batch_run: None,
         }
     }
@@ -3035,6 +3040,150 @@ impl AppState {
         self.ui.open_modal(Modal::Batch, focus);
     }
 
+    /// Prepares the OCR dialog (FR-15…FR-19, FR-108).
+    ///
+    /// The output copy defaults to `<stem>-searchable.pdf` beside the last
+    /// folder used, the language list to `en` and the DPI to the core default.
+    /// The pack folder is seeded from the imported model directory when the
+    /// user has set one; otherwise the dialog leaves it blank so the worker
+    /// searches the default roots.
+    pub fn open_ocr(&mut self, focus: Option<egui::Id>) {
+        if self.ui.ocr.output.trim().is_empty() {
+            let stem = self.output_stem();
+            let path = self.tool_default_dir().join(format!("{stem}-searchable.pdf"));
+            self.ui.ocr.output = path.to_string_lossy().into_owned();
+        }
+        if self.ui.ocr.languages.trim().is_empty() {
+            self.ui.ocr.languages = "en".to_string();
+        }
+        if self.ui.ocr.dpi.trim().is_empty() {
+            self.ui.ocr.dpi = libellus_core::limits::DEFAULT_OCR_DPI.to_string();
+        }
+        if self.ui.ocr.pack_root.trim().is_empty() {
+            if let Some(dir) = &self.prefs.ocr_model_dir {
+                self.ui.ocr.pack_root = dir.to_string_lossy().into_owned();
+            }
+        }
+        if self.ui.ocr.font_name.trim().is_empty() {
+            self.ui.ocr.font_name = "OCR".to_string();
+        }
+        self.ui.ocr.notice = None;
+        self.ui.open_modal(Modal::Ocr, focus);
+    }
+
+    /// Validates the OCR form and queues the render worker's recognition pass.
+    ///
+    /// Nothing is written here. The render worker loads the local packs before
+    /// reading any pixel and returns fitted layer specs in
+    /// `Event::OcrPrepared`; the app then forwards them to the job thread as a
+    /// `SaveWith` copy, so the one write path still writes the file. A blank
+    /// page list is sent as `only_without_text`, which the worker resolves
+    /// against the pages' current text layers.
+    pub fn queue_ocr(&mut self) -> Result<(), String> {
+        if self.job.is_some() {
+            return Err("A job is already running. Wait for it to finish.".to_string());
+        }
+        let destination = PathBuf::from(self.ui.ocr.output.trim());
+        Self::validate_output_path(&destination, "output")?;
+        let dpi_message = format!(
+            "DPI must be a whole number between {} and {}.",
+            libellus_core::limits::OCR_DPI_MIN,
+            libellus_core::limits::OCR_DPI_MAX
+        );
+        let dpi = self
+            .ui
+            .ocr
+            .dpi
+            .trim()
+            .parse::<u16>()
+            .map_err(|_| dpi_message.clone())?;
+        if !(libellus_core::limits::OCR_DPI_MIN..=libellus_core::limits::OCR_DPI_MAX).contains(&dpi) {
+            return Err(dpi_message);
+        }
+        let languages: Vec<String> = self
+            .ui
+            .ocr
+            .languages
+            .split(|character: char| character == ',' || character.is_whitespace())
+            .map(|part| part.trim().to_ascii_lowercase())
+            .filter(|part| !part.is_empty())
+            .collect();
+        if languages.is_empty() {
+            return Err("Name at least one language code, such as en or id.".to_string());
+        }
+        let face_name = self.ui.ocr.font_name.trim();
+        if face_name.is_empty() {
+            return Err("Name the substitute face written into /BaseFont.".to_string());
+        }
+        let face_path = PathBuf::from(self.ui.ocr.font_path.trim());
+        if face_path.as_os_str().is_empty() {
+            return Err("Choose a TrueType face file for the invisible text layer.".to_string());
+        }
+        if !face_path.is_file() {
+            return Err(format!(
+                "The face file {} does not exist. Choose a TrueType file.",
+                face_path.display()
+            ));
+        }
+        let pack_root = {
+            let typed = self.ui.ocr.pack_root.trim();
+            if typed.is_empty() {
+                None
+            } else {
+                Some(PathBuf::from(typed))
+            }
+        };
+        let pages_text = self.ui.ocr.pages.clone();
+        let only_without_text = pages_text.trim().is_empty();
+        let (pages, tab_id) = {
+            let tab = self
+                .active_tab()
+                .ok_or_else(|| "Open a document first.".to_string())?;
+            let indices = crop::parse_pages(&pages_text, tab.model().page_count() as u32)?;
+            let mut pages = Vec::with_capacity(indices.len());
+            for index in indices {
+                let entry = tab.model().pages.get(index as usize).ok_or_else(|| {
+                    format!("Page {} is no longer in this document.", index + 1)
+                })?;
+                pages.push(libellus_core::message::OcrPageRequest {
+                    key: entry.source_key.clone(),
+                    index: entry.source_index,
+                    rotation: entry.rotation,
+                    page: index + 1,
+                });
+            }
+            (pages, tab.id())
+        };
+        let face = libellus_core::font_subset::FontFace {
+            name: face_name.to_string(),
+            path: face_path,
+        };
+        let id = libellus_core::JobId::next();
+        let cancel = CancelToken::new();
+        self.job = Some(RunningJob {
+            id,
+            cancel: cancel.clone(),
+            tab: Some(tab_id),
+            write_back: false,
+        });
+        self.pending_ocr = Some(destination);
+        self.ui.ocr.notice = None;
+        self.ui.ocr.status = None;
+        self.ui.ocr.running = true;
+        self.queue(Command::OcrPrepare {
+            id,
+            pages,
+            only_without_text,
+            dpi,
+            languages,
+            pack_root,
+            face,
+            show_layer: self.ui.ocr.show_layer,
+            cancel,
+        });
+        Ok(())
+    }
+
     /// Appends the origin path of every open document to the batch's file list.
     ///
     /// Returns how many paths were added. A tab with no file on disk (a new
@@ -4872,6 +5021,51 @@ impl AppState {
                     self.advance_batch();
                 }
             }
+            Event::OcrPrepared {
+                job,
+                specs,
+                pages,
+                cancelled,
+                note,
+            } => {
+                let Some(running) = self.job.as_ref().filter(|running| running.id == job) else {
+                    return;
+                };
+                let cancel = running.cancel.clone();
+                let tab_id = running.tab;
+                let Some(destination) = self.pending_ocr.clone() else {
+                    return;
+                };
+                let Some(tab) = tab_id.and_then(|id| self.tabs.get(id)) else {
+                    return;
+                };
+                // The render worker produced the fitted layer specs; the job
+                // worker writes them through the single write path as a copy.
+                // The copy carries the staged crops and edits like any save.
+                let mut materialisation =
+                    Self::tab_materialisation(tab, &self.pending_crops, &self.pending_edits);
+                materialisation.ocr_layers = specs;
+                let model = Box::new(tab.model().clone());
+                self.ui.ocr.status = Some(note.unwrap_or_else(|| {
+                    if cancelled {
+                        format!("Recognition was cancelled; {pages} page(s) were kept.")
+                    } else {
+                        format!("{pages} page(s) recognised; writing the text layer.")
+                    }
+                }));
+                self.queue(Command::Run {
+                    id: job,
+                    job: JobKind::SaveWith {
+                        dest: destination,
+                        policy: CollisionPolicy::KeepBoth,
+                        mode: libellus_core::SaveMode::Copy,
+                        model,
+                        store: self.sources.clone(),
+                        materialisation: Box::new(materialisation),
+                    },
+                    cancel,
+                });
+            }
             Event::Progress { progress } => {
                 if self.job.as_ref().map(|job| job.id) == Some(progress.job) {
                     self.ui.progress = Some(progress);
@@ -4893,6 +5087,7 @@ impl AppState {
                 }
                 let running = self.job.take().expect("the id was matched above");
                 let compress_before = self.pending_compress.take();
+                let ocr_pending = self.pending_ocr.take();
                 if let Some(scratch) = self.scratch_pngs.remove(&job) {
                     // The job that read this PNG has ended, successfully or not.
                     // Leaving it behind would make every capture a leaked file.
@@ -4950,6 +5145,14 @@ impl AppState {
                         Some("The job did not finish.".to_string())
                     }
                 });
+                if ocr_pending.is_some() {
+                    // The recognition dialog stays open so its notice shows the
+                    // worker's sentence: a missing pack or an empty page list
+                    // arrives here, not as a modal that closed behind it.
+                    self.ui.ocr.running = false;
+                    self.ui.ocr.status = None;
+                    self.ui.ocr.notice = notice.clone();
+                }
                 if compared {
                     // A comparison that failed has no `ComparePrepared`, so the
                     // dialog would otherwise sit empty behind the status bar.
@@ -5383,6 +5586,7 @@ impl AppState {
             CommandId::Split => self.open_tools(ToolKind::Split, focus),
             CommandId::Compress => self.open_tools(ToolKind::Compress, focus),
             CommandId::Batch => self.open_batch(focus),
+            CommandId::Ocr => self.open_ocr(focus),
             CommandId::Metadata => self.open_tools(ToolKind::Metadata, focus),
             CommandId::Sanitise => self.open_tools(ToolKind::Sanitise, focus),
             CommandId::ImportImage => self.open_import(focus),
@@ -6175,11 +6379,13 @@ mod tests {
     }
 
     #[test]
-    fn running_a_pending_command_refuses_it_and_changes_nothing() {
+    fn running_an_unavailable_command_refuses_it_and_changes_nothing() {
         let mut state = state_with_a_document();
         let before = state.tabs.len();
 
-        let outcome = state.run(CommandId::Ocr, None);
+        // Delete pages needs a selection; with none the registry refuses it
+        // before the command body runs.
+        let outcome = state.run(CommandId::DeletePages, None);
         assert!(matches!(outcome, CommandOutcome::Unavailable(_)));
         assert_eq!(state.tabs.len(), before);
         assert!(!state.tabs.active_tab().unwrap().dirty());
@@ -7288,7 +7494,7 @@ mod tests {
     #[test]
     fn a_refused_command_is_recorded_as_info() {
         let mut state = AppState::new(Settings::default());
-        let outcome = state.run(CommandId::Ocr, None);
+        let outcome = state.run(CommandId::Save, None);
         assert!(matches!(outcome, CommandOutcome::Unavailable(_)));
 
         let entries = state.ui.notifications.entries();
@@ -8339,5 +8545,197 @@ mod tests {
             "a path already listed is not added twice"
         );
         assert_eq!(state.ui.batch.inputs, "C:/docs/a.pdf");
+    }
+
+    fn ocr_face(name: &str) -> PathBuf {
+        let path = std::env::temp_dir().join(format!(
+            "libellus-ocr-face-{}-{name}.ttf",
+            std::process::id()
+        ));
+        if !path.exists() {
+            std::fs::write(&path, b"placeholder face").expect("temp face");
+        }
+        path
+    }
+
+    #[test]
+    fn queue_ocr_refuses_a_missing_face_and_bad_fields() {
+        let mut state = state_with_a_document();
+        state.open_ocr(None);
+        assert_eq!(state.ui.modal, Some(Modal::Ocr));
+        assert!(state.ui.ocr.output.ends_with("-searchable.pdf"));
+
+        state.ui.ocr.output = "searchable.pdf".to_string();
+        state.ui.ocr.font_path = "definitely-missing-face.ttf".to_string();
+        let error = state.queue_ocr().expect_err("missing face");
+        assert!(error.contains("does not exist"), "{error}");
+        assert!(state.job.is_none());
+
+        state.ui.ocr.font_path = ocr_face("validation").to_string_lossy().into_owned();
+        state.ui.ocr.dpi = "10".to_string();
+        assert!(state.queue_ocr().is_err());
+        assert!(state.job.is_none());
+
+        state.ui.ocr.dpi = "300".to_string();
+        state.ui.ocr.languages = " , ".to_string();
+        assert!(state.queue_ocr().is_err());
+        assert!(state.job.is_none());
+        assert!(state.take_commands().is_empty());
+    }
+
+    #[test]
+    fn an_ocr_pass_recognises_blank_pages_then_writes_the_layer_through_a_copy() {
+        let face = ocr_face("flow");
+        let mut state = state_with_a_document();
+        state.ui.ocr.output = "searchable.pdf".to_string();
+        state.ui.ocr.font_path = face.to_string_lossy().into_owned();
+        state.queue_ocr().expect("queue ocr");
+        assert!(state.ui.ocr.running);
+        assert!(state.job.is_some());
+
+        let commands = state.take_commands();
+        let job = match &commands[0] {
+            Command::OcrPrepare {
+                id,
+                pages,
+                only_without_text,
+                dpi,
+                languages,
+                face,
+                show_layer,
+                ..
+            } => {
+                assert_eq!(pages.len(), 3);
+                assert_eq!(pages[0].page, 1);
+                assert_eq!(pages[2].page, 3);
+                assert!(*only_without_text, "a blank page list means pages with no text");
+                assert_eq!(*dpi, 300);
+                assert_eq!(languages, &vec!["en".to_string()]);
+                assert_eq!(face.name, "OCR");
+                assert!(!*show_layer);
+                *id
+            }
+            other => panic!("expected one OCR prepare command, got {other:?}"),
+        };
+        assert_eq!(commands.len(), 1);
+
+        let spec = libellus_core::ocr::OcrLayerSpec {
+            page: 1,
+            words: vec![libellus_core::RecognisedWord {
+                text: "HELLO".to_string(),
+                rect: PdfRect::new(4.0, 4.0, 40.0, 20.0),
+            }],
+            face: libellus_core::font_subset::FontFace {
+                name: "OCR".to_string(),
+                path: face.clone(),
+            },
+            show_layer: false,
+        };
+        state.apply_event(Event::OcrPrepared {
+            job,
+            specs: vec![spec],
+            pages: 1,
+            cancelled: false,
+            note: Some("1 of 3 page(s) recognised; the text layer is written to the copy.".to_string()),
+        });
+        assert!(state.ui.ocr.status.is_some());
+
+        let commands = state.take_commands();
+        match commands.as_slice() {
+            [Command::Run {
+                id,
+                job: JobKind::SaveWith {
+                    dest,
+                    mode,
+                    materialisation,
+                    ..
+                },
+                ..
+            }] => {
+                assert_eq!(*id, job);
+                assert_eq!(dest, &PathBuf::from("searchable.pdf"));
+                assert_eq!(*mode, libellus_core::SaveMode::Copy);
+                assert_eq!(materialisation.ocr_layers.len(), 1);
+                assert_eq!(materialisation.ocr_layers[0].words[0].text, "HELLO");
+            }
+            other => panic!("expected one save command, got {}", other.len()),
+        }
+
+        state.apply_event(Event::JobDone {
+            job,
+            ok: true,
+            code: None,
+            message: Some("Saved searchable.pdf.".to_string()),
+            payload: Some(libellus_core::JobPayload {
+                path: Some(PathBuf::from("searchable.pdf")),
+                bytes: None,
+                pages: Some(3),
+            }),
+        });
+        assert!(state.job.is_none());
+        assert!(!state.ui.ocr.running);
+        assert!(state.ui.ocr.status.is_none());
+        assert_eq!(state.ui.ocr.notice.as_deref(), Some("Saved searchable.pdf."));
+    }
+
+    #[test]
+    fn an_explicit_ocr_page_list_is_not_filtered_by_existing_text() {
+        let face = ocr_face("pages");
+        let mut state = state_with_a_document();
+        state.ui.ocr.output = "searchable.pdf".to_string();
+        state.ui.ocr.font_path = face.to_string_lossy().into_owned();
+        state.ui.ocr.pages = "2-3".to_string();
+        state.ui.ocr.languages = "en, id".to_string();
+        state.queue_ocr().expect("queue ocr");
+
+        let commands = state.take_commands();
+        match &commands[0] {
+            Command::OcrPrepare {
+                pages,
+                only_without_text,
+                languages,
+                ..
+            } => {
+                assert!(!*only_without_text);
+                assert_eq!(pages.len(), 2);
+                assert_eq!(pages[0].page, 2);
+                assert_eq!(pages[1].page, 3);
+                assert_eq!(languages.len(), 2);
+                assert_eq!(languages[1], "id");
+            }
+            other => panic!("expected an OCR prepare command, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn an_ocr_prepare_failure_lands_in_the_dialog_notice() {
+        let face = ocr_face("failure");
+        let mut state = state_with_a_document();
+        state.ui.ocr.output = "searchable.pdf".to_string();
+        state.ui.ocr.font_path = face.to_string_lossy().into_owned();
+        state.queue_ocr().expect("queue ocr");
+        let _ = state.take_commands();
+        let job = state.job.as_ref().expect("job").id;
+
+        state.apply_event(Event::JobDone {
+            job,
+            ok: false,
+            code: Some(ErrorCode::OcrModelMissing),
+            message: Some(
+                "The OCR pack at C:\\packs\\en has no readable glyphs.txt, so no recognition was attempted."
+                    .to_string(),
+            ),
+            payload: None,
+        });
+        assert!(state.job.is_none());
+        assert!(!state.ui.ocr.running);
+        assert!(state
+            .ui
+            .ocr
+            .notice
+            .as_deref()
+            .expect("notice")
+            .contains("glyphs.txt"));
+        assert!(state.take_commands().is_empty());
     }
 }

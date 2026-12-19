@@ -25,7 +25,9 @@ use crate::annot::{AnnotationStore, CommentRecord};
 use crate::compare::Report as CompareReport;
 use crate::error::ErrorCode;
 use crate::export::job::{ExportFile, ExportFormat, ExportSpec};
+use crate::font_subset::FontFace;
 use crate::geom::{PdfRect, Rotation};
+use crate::ocr::OcrLayerSpec;
 use crate::pdf::metadata::InfoRead;
 use crate::plan::{AnnotFootprint, Uid};
 use crate::search::Hit;
@@ -119,13 +121,28 @@ pub enum RenderUnavailableReason {
 // Commands
 // ---------------------------------------------------------------------------
 
+/// One output page for the render thread's OCR pass.
+///
+/// The plan may reorder, rotate or duplicate pages from several sources, so a
+/// page is named by its source plus the 1-based position it occupies in the
+/// plan. `page` is where the fitted layer is attached; the pixels come from
+/// `key`/`index` rendered at `rotation`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct OcrPageRequest {
+    pub key: SourceKey,
+    pub index: u32,
+    pub rotation: Rotation,
+    /// 1-based page in the plan the text layer is written to.
+    pub page: u32,
+}
+
 /// Work for the render thread or the job thread.
 ///
 /// Which thread a variant belongs to is decided by the caller: `Open`,
-/// `CloseSource`, `RenderPage`, `ExtractText`, `Search`, `Compare`, `Export`
-/// and `BatchConvert` go to the render thread; `Run` and `Cancel` go to the
-/// job thread (`Cancel` reaches both, because an export is cancelled on the
-/// render thread and its final write is cancelled on the job thread);
+/// `CloseSource`, `RenderPage`, `ExtractText`, `Search`, `Compare`, `Export`,
+/// `BatchConvert` and `OcrPrepare` go to the render thread; `Run` and `Cancel`
+/// go to the job thread (`Cancel` reaches both, because an export is cancelled
+/// on the render thread and its final write is cancelled on the job thread);
 /// `Shutdown` goes to both.
 #[derive(Debug)]
 pub enum Command {
@@ -216,6 +233,25 @@ pub enum Command {
         dpi: u16,
         /// Folder the output file is named into, with `batch::output_name`.
         out_dir: PathBuf,
+        cancel: CancelToken,
+    },
+    /// Recognises plan pages on the render thread (FR-15…FR-19, FR-108).
+    ///
+    /// The worker loads the local language packs, skips pages that already
+    /// carry text when `only_without_text` is set, rasterises each remaining
+    /// page through pdfium and runs the recogniser. It writes nothing: the app
+    /// forwards the fitted layer specs to the job thread as a `SaveWith` copy,
+    /// so the single write path still writes every file. `page` is 1-based in
+    /// the plan, which is what the layer is attached to.
+    OcrPrepare {
+        id: JobId,
+        pages: Vec<OcrPageRequest>,
+        only_without_text: bool,
+        dpi: u16,
+        languages: Vec<String>,
+        pack_root: Option<PathBuf>,
+        face: FontFace,
+        show_layer: bool,
         cancel: CancelToken,
     },
 
@@ -321,6 +357,18 @@ pub enum Event {
         job: JobId,
         index: u32,
         message: String,
+    },
+    /// The OCR pass finished and produced one layer spec per page with words.
+    ///
+    /// `cancelled` is true when Cancel stopped the run after some pages; the
+    /// specs hold the pages that finished, which are still written. `note`
+    /// says how many pages were recognised or that the run was cut short.
+    OcrPrepared {
+        job: JobId,
+        specs: Vec<OcrLayerSpec>,
+        pages: u32,
+        cancelled: bool,
+        note: Option<String>,
     },
 
     // --- searching -------------------------------------------------------

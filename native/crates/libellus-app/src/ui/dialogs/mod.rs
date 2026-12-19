@@ -35,6 +35,7 @@ pub mod import;
 pub mod insert_pages;
 pub mod new_doc;
 pub mod notifications;
+pub mod ocr;
 pub mod office;
 pub mod open;
 pub mod password;
@@ -135,6 +136,10 @@ pub fn show(ctx: &egui::Context, state: &mut AppState) {
             "Batch convert and compress",
             "One operation across a list of files. Each input gets its own result row; a failed file does not stop the rest.",
         ),
+        Modal::Ocr => (
+            "Make searchable (OCR)",
+            "Recognise scanned pages with a local language pack and write an invisible text layer into a copy. Nothing is downloaded.",
+        ),
         Modal::Print => (
             "Print",
             "Impose pages onto sheets and write a print-ready PDF. The operating system's print dialog is the handoff.",
@@ -202,6 +207,7 @@ pub fn show(ctx: &egui::Context, state: &mut AppState) {
                 Modal::Scan => scan::show(ui, state),
                 Modal::Export => convert::show(ui, state),
                 Modal::Batch => batch::show(ui, state),
+                Modal::Ocr => ocr::show(ui, state),
                 Modal::Print => print::show(ui, state),
                 Modal::Preflight => preflight::show(ui, state),
                 Modal::Compare => compare::show(ui, state),

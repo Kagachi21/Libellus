@@ -38,7 +38,7 @@ pub fn recognise_page(
         )));
     }
     let mut words = Vec::new();
-    for line in engine.recognise(&image)? {
+    for line in engine.recognise(&image, dpi)? {
         words.extend(line.words);
     }
     words.retain(|word| {
@@ -128,7 +128,7 @@ mod tests {
             Ok(Self)
         }
 
-        fn recognise(&self, image: &RasterImage) -> CoreResult<Vec<OcrLine>> {
+        fn recognise(&self, image: &RasterImage, _dpi: u16) -> CoreResult<Vec<OcrLine>> {
             let word = RecognisedWord {
                 text: "scan".to_string(),
                 rect: PdfRect::new(10.0, 20.0, 60.0, 40.0),

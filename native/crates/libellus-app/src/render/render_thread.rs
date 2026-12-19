@@ -206,6 +206,33 @@ fn handle(
             );
             cancellations.remove(&id);
         }
+        Command::OcrPrepare {
+            id,
+            pages,
+            only_without_text,
+            dpi,
+            languages,
+            pack_root,
+            face,
+            show_layer,
+            cancel,
+        } => {
+            cancellations.insert(id, cancel.clone());
+            ocr_prepare(
+                renderer,
+                events,
+                id,
+                &pages,
+                only_without_text,
+                dpi,
+                &languages,
+                pack_root.as_deref(),
+                &face,
+                show_layer,
+                &cancel,
+            );
+            cancellations.remove(&id);
+        }
         Command::Shutdown | Command::Run { .. } | Command::Cancel { .. } => {}
     }
 }
@@ -416,6 +443,162 @@ fn batch_convert(
             });
         }
     }
+}
+
+/// Recognises the requested plan pages on the render thread (FR-15…FR-19).
+///
+/// The worker loads the local language packs before any pixel is read, skips
+/// pages that already carry text when `only_without_text` is set, then asks
+/// pdfium for each remaining page's raster and runs the recogniser. It writes
+/// nothing: `Event::OcrPrepared` hands the fitted layer specs to the app, which
+/// forwards them to the job thread as a `SaveWith` copy through the single
+/// write path. Cancel is checked at every page boundary, so the pages finished
+/// before it are still returned and kept searchable.
+#[allow(clippy::too_many_arguments)]
+fn ocr_prepare(
+    renderer: &Renderer,
+    events: &EventSink,
+    id: libellus_core::JobId,
+    pages: &[libellus_core::message::OcrPageRequest],
+    only_without_text: bool,
+    dpi: u16,
+    languages: &[String],
+    pack_root: Option<&std::path::Path>,
+    face: &libellus_core::font_subset::FontFace,
+    show_layer: bool,
+    cancel: &libellus_core::CancelToken,
+) {
+    let fail = |error: CoreError| {
+        let _ = events.send(Event::JobDone {
+            job: id,
+            ok: false,
+            code: Some(error.code),
+            message: Some(error.user_message()),
+            payload: None,
+        });
+    };
+    let fail_message = |message: String| {
+        let _ = events.send(Event::JobDone {
+            job: id,
+            ok: false,
+            code: None,
+            message: Some(message),
+            payload: None,
+        });
+    };
+    if cancel.should_stop() {
+        fail_message("Recognition was cancelled before any page was read.".to_string());
+        return;
+    }
+    let roots = match pack_root {
+        Some(root) => vec![root.to_path_buf()],
+        None => libellus_core::ocr::pack::default_roots(),
+    };
+    let engine = match libellus_core::ocr::load_for_languages(&roots, languages) {
+        Ok(engine) => engine,
+        Err(error) => {
+            fail(error);
+            return;
+        }
+    };
+    let mut targets: Vec<&libellus_core::message::OcrPageRequest> = Vec::new();
+    for page in pages {
+        if only_without_text {
+            match renderer.extract(&page.key, page.index) {
+                Ok(lines) => {
+                    if lines.iter().any(|line| !line.is_empty()) {
+                        continue;
+                    }
+                }
+                Err(error) => {
+                    fail(error);
+                    return;
+                }
+            }
+        }
+        targets.push(page);
+    }
+    if targets.is_empty() {
+        fail_message(
+            "Every page already has a text layer, so there is nothing to recognise.".to_string(),
+        );
+        return;
+    }
+    let total = targets.len() as u32;
+    let mut progress = |progress: libellus_core::Progress| {
+        let _ = events.send(Event::Progress {
+            progress: libellus_core::Progress { job: id, ..progress },
+        });
+    };
+    progress(libellus_core::Progress::new(
+        id,
+        libellus_core::Phase::Recognising,
+        0,
+        total,
+    ));
+    let mut specs = Vec::new();
+    let mut done = 0u32;
+    let mut cancelled = false;
+    for (position, page) in targets.iter().enumerate() {
+        if cancel.should_stop() {
+            cancelled = true;
+            break;
+        }
+        let words = match libellus_core::ocr::text_layer::recognise_page(
+            &engine,
+            renderer as &dyn PageRasterizer,
+            &page.key,
+            page.index,
+            dpi,
+            page.rotation,
+        ) {
+            Ok(words) => words,
+            Err(error) => {
+                fail(error);
+                return;
+            }
+        };
+        done = position as u32 + 1;
+        progress(libellus_core::Progress::new(
+            id,
+            libellus_core::Phase::Recognising,
+            done,
+            total,
+        ));
+        if words.is_empty() {
+            continue;
+        }
+        specs.push(libellus_core::ocr::OcrLayerSpec {
+            page: page.page,
+            words,
+            face: face.clone(),
+            show_layer,
+        });
+    }
+    if specs.is_empty() {
+        fail_message(if cancelled {
+            "Recognition was cancelled before any page produced words; no text layer was written."
+                .to_string()
+        } else {
+            "The engine returned no word boxes, so no text layer was written.".to_string()
+        });
+        return;
+    }
+    let recognised = specs.len() as u32;
+    let note = if cancelled {
+        format!(
+            "Recognition was cancelled after {done} of {total} page(s); the {recognised} page(s) finished so far were kept."
+        )
+    } else {
+        format!("{recognised} of {total} page(s) recognised; the text layer is written to the copy.")
+    };
+    let _ = events.send(Event::OcrPrepared {
+        job: id,
+        specs,
+        pages: recognised,
+        cancelled,
+        note: Some(note),
+    });
 }
 
 fn open(

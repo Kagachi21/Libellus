@@ -152,8 +152,8 @@ pub use message::{Command, DocInfo, Event, RenderUnavailableReason};
 pub use ocr::{
     detect::detect as detect_language,
     engine::{
-        load_for_language as load_ocr_engine, OcrEngine, OcrLine, StubOcrEngine,
-        OCR_ENGINE_LIMITATION, RECOGNITION_UNAVAILABLE,
+        load_for_language as load_ocr_engine, load_for_languages as load_ocr_languages,
+        GlyphOcrEngine, OcrEngine, OcrLine, OCR_ENGINE_LIMITATION, OCR_QUALITY_CAVEAT,
     },
     text_layer::{pages_without_text, recognise_pages, WORD_BOX_LIMITATION},
     words_from_lines, FontFitReport, LanguageSuggestion, OcrLayerSpec, RecognisedWord,

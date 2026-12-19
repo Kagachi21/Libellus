@@ -275,11 +275,13 @@ mod tests {
     #[test]
     fn a_box_matching_the_face_em_span_fits_with_no_deviation() {
         // Advance 3 em for the word; size 20 makes 60 pt wide. Height 20 is
-        // exactly (0.8 - -0.2) * 20, so all four edges land on the box.
+        // exactly (0.8 - -0.2) * 20, so all four edges land on the box. The
+        // box centre is 210; the em span is centred on it, so the baseline is
+        // 210 - (0.8 - 0.2) / 2 * 20 = 204.
         let rect = PdfRect::new(100.0, 200.0, 160.0, 220.0);
         let (size, baseline, deviation) = fit_box(&rect, 3.0, 0.8, -0.2).expect("fits");
         assert!((size - 20.0).abs() < 1e-9, "size {size}");
-        assert!((baseline - 200.0).abs() < 1e-9, "baseline {baseline}");
+        assert!((baseline - 204.0).abs() < 1e-9, "baseline {baseline}");
         assert!(deviation < 1e-9, "deviation {deviation}");
     }
 
