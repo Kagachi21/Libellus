@@ -241,6 +241,10 @@ pub struct Materialisation {
     /// signature's byte range cannot be encrypted after it is computed.
     pub encryption: Option<crate::pdf::encrypt::EncryptionSpec>,
     pub encryption_reports: RefCell<Vec<crate::pdf::encrypt::EncryptReport>>,
+    /// PDF/UA structural tags. Applied after imposition and before metadata,
+    /// so the marks cover the final page streams of the pages that are written.
+    pub ua: Option<crate::ua::UaSpec>,
+    pub ua_reports: RefCell<Vec<crate::ua::UaReport>>,
     pub date: String,
 }
 
@@ -384,6 +388,10 @@ pub fn write_document(
     if let Some(job) = &materialisation.print {
         let sheets = print::impose(&mut grafted.doc, &grafted.pages, job)?;
         grafted.pages = sheets;
+    }
+    if let Some(spec) = &materialisation.ua {
+        let report = crate::ua::materialise(&mut grafted.doc, &grafted.pages, spec)?;
+        *materialisation.ua_reports.borrow_mut() = vec![report];
     }
 
     // 4. Metadata, then sanitising, then bytes. `/Producer` is preserved from

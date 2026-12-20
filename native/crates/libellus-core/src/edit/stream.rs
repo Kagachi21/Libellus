@@ -405,6 +405,120 @@ pub(crate) fn xobject_draws(bytes: &[u8]) -> CoreResult<Vec<XObjectDraw>> {
     Ok(out)
 }
 
+/// Which structure type a marked-content span carries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MarkKind {
+    Paragraph,
+    Figure,
+}
+
+/// One inserted marked-content sequence, in content-stream order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ContentMark {
+    pub mcid: u32,
+    pub kind: MarkKind,
+}
+
+/// The stream with marks inserted and the MCIDs that were assigned.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MarkEdit {
+    pub bytes: Vec<u8>,
+    pub marks: Vec<ContentMark>,
+}
+
+struct MarkRange {
+    start: usize,
+    end: usize,
+    kind: MarkKind,
+}
+
+/// Wraps each text object that actually shows glyphs in `/P <</MCID n>> BDC
+/// … EMC`, and each `Do` drawing a named image in `/Figure <</MCID n>> BDC
+/// … EMC`. MCIDs are assigned in stream order, which is the reading order this
+/// build can claim; no geometric column detection is attempted.
+///
+/// The same tokenizer as the removal and XObject passes defines "a glyph-showing
+/// operator" and "a `Do` name". A second lexer here would disagree with them on
+/// strings and inline images.
+pub fn mark_content(bytes: &[u8], image_names: &[String]) -> CoreResult<MarkEdit> {
+    let tokens = tokenize(bytes)?;
+    let operations = group(&tokens, bytes);
+    let mut ranges: Vec<MarkRange> = Vec::new();
+    let mut text_start: Option<usize> = None;
+    let mut text_has_glyph = false;
+
+    for op in &operations {
+        match op.operator.as_slice() {
+            b"BT" => {
+                text_start = Some(op.start);
+                text_has_glyph = false;
+            }
+            b"ET" => {
+                if let Some(start) = text_start.take() {
+                    if text_has_glyph {
+                        ranges.push(MarkRange {
+                            start,
+                            end: op.end,
+                            kind: MarkKind::Paragraph,
+                        });
+                    }
+                }
+            }
+            b"Tj" | b"TJ" | b"'" | b"\"" if text_start.is_some() => {
+                text_has_glyph = true;
+            }
+            b"Do" => {
+                let Some(span) = op.operands.first() else {
+                    continue;
+                };
+                let raw = &bytes[span.start..span.end];
+                if !is_name(raw) {
+                    continue;
+                }
+                let name = String::from_utf8_lossy(&raw[1..]);
+                if image_names.iter().any(|image| image == name.as_ref()) {
+                    ranges.push(MarkRange {
+                        start: op.start,
+                        end: op.end,
+                        kind: MarkKind::Figure,
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+
+    ranges.sort_by_key(|range| range.start);
+    let mut marks: Vec<ContentMark> = Vec::new();
+    let mut out = Vec::with_capacity(bytes.len() + ranges.len() * 32);
+    let mut cursor = 0usize;
+    for range in ranges {
+        // A `Do` inside a text object is already covered by the outer mark.
+        if range.start < cursor {
+            continue;
+        }
+        let mcid = marks.len() as u32;
+        let tag = match range.kind {
+            MarkKind::Paragraph => "P",
+            MarkKind::Figure => "Figure",
+        };
+        out.extend_from_slice(&bytes[cursor..range.start]);
+        out.extend_from_slice(format!("/{tag} << /MCID {mcid} >> BDC\n").as_bytes());
+        out.extend_from_slice(&bytes[range.start..range.end]);
+        out.extend_from_slice(b"\nEMC\n");
+        cursor = range.end;
+        marks.push(ContentMark {
+            mcid,
+            kind: range.kind,
+        });
+    }
+    out.extend_from_slice(&bytes[cursor..]);
+    Ok(MarkEdit {
+        bytes: out,
+        marks,
+    })
+}
+
 fn in_block(matrix: TextMatrix, size: f64, rect: PdfRect) -> bool {
     let (x, y) = matrix.apply(0.0, 0.0);
     let pad_y = size.max(1.0);

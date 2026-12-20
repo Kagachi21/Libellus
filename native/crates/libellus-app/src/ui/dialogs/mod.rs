@@ -49,6 +49,7 @@ pub mod settings;
 pub mod shortcuts;
 pub mod text_edit;
 pub mod tools;
+pub mod ua;
 
 pub fn show(ctx: &egui::Context, state: &mut AppState) {
     let Some(modal) = state.ui.modal else {
@@ -140,6 +141,10 @@ pub fn show(ctx: &egui::Context, state: &mut AppState) {
             "Make searchable (OCR)",
             "Recognise scanned pages with a local language pack and write an invisible text layer into a copy. Nothing is downloaded.",
         ),
+        Modal::Ua => (
+            "Make accessible (PDF/UA)",
+            "Write a tagged copy with a structure tree, alt text and the document language. Reading order follows the order the producer drew the page.",
+        ),
         Modal::Print => (
             "Print",
             "Impose pages onto sheets and write a print-ready PDF. The operating system's print dialog is the handoff.",
@@ -208,6 +213,7 @@ pub fn show(ctx: &egui::Context, state: &mut AppState) {
                 Modal::Export => convert::show(ui, state),
                 Modal::Batch => batch::show(ui, state),
                 Modal::Ocr => ocr::show(ui, state),
+                Modal::Ua => ua::show(ui, state),
                 Modal::Print => print::show(ui, state),
                 Modal::Preflight => preflight::show(ui, state),
                 Modal::Compare => compare::show(ui, state),

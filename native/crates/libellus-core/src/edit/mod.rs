@@ -14,7 +14,10 @@ pub use rtl::{
     caret_after_last_visual, caret_from_visual, logical_actual, prepare as prepare_line,
     selection_from_visual, shaped_logical, PreparedLine,
 };
-pub use stream::{remaining_in_rect, remove_block_text, StreamEdit, TextMatrix};
+pub use stream::{
+    mark_content, remaining_in_rect, remove_block_text, ContentMark, MarkEdit, MarkKind, StreamEdit,
+    TextMatrix,
+};
 
 pub(crate) use paragraph::{normalise_contents, replace_contents};
 pub(crate) use stream::{content_operations, xobject_draws, ContentOperation, XObjectDraw};

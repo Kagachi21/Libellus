@@ -230,6 +230,9 @@ pub struct AppState {
     /// fitted layer specs in `Event::OcrPrepared`; this is the path the job
     /// thread writes them to, and it is cleared when `JobDone` arrives.
     pending_ocr: Option<PathBuf>,
+    /// Destination of the PDF/UA copy in flight. The dialog stays open so its
+    /// notice can show the write result; this id is cleared when `JobDone` lands.
+    pending_ua: Option<PathBuf>,
     /// The batch in flight (FR-70). The app drives it one file at a time; the
     /// rows it has collected live in `ui.batch.results` once the batch ends.
     batch_run: Option<BatchRun>,
@@ -282,6 +285,7 @@ impl AppState {
             pending_insert: None,
             pending_compress: None,
             pending_ocr: None,
+            pending_ua: None,
             batch_run: None,
         }
     }
@@ -3200,6 +3204,113 @@ impl AppState {
         Ok(())
     }
 
+    /// Opens the PDF/UA dialog with a fresh copy name and the document's title.
+    pub fn open_ua(&mut self, focus: Option<egui::Id>) {
+        if self.ui.ua.output.trim().is_empty() {
+            let stem = self.output_stem();
+            let path = self.tool_default_dir().join(format!("{stem}-accessible.pdf"));
+            self.ui.ua.output = path.to_string_lossy().into_owned();
+        }
+        if self.ui.ua.title.trim().is_empty() {
+            self.ui.ua.title = self
+                .active_tab()
+                .and_then(|tab| tab.model().metadata.title.clone())
+                .unwrap_or_default();
+        }
+        if self.ui.ua.language.trim().is_empty() {
+            self.ui.ua.language = "en".to_string();
+        }
+        self.ui.ua.notice = None;
+        self.ui.ua.running = false;
+        self.ui.open_modal(Modal::Ua, focus);
+    }
+
+    /// Queues one tagged copy through the single write path.
+    ///
+    /// The form owns no PDF work: it validates the language, page list and
+    /// destination, then hands a `UaSpec` to `SaveWith` in copy mode. The plan
+    /// still points at the source, so tagging a copy can never change the
+    /// document the user has open.
+    pub fn queue_ua(&mut self) -> Result<(), String> {
+        if self.job.is_some() {
+            return Err("A job is already running. Wait for it to finish.".to_string());
+        }
+        let language = self.ui.ua.language.trim().to_string();
+        if language.is_empty() {
+            return Err("Name a document language such as en or id.".to_string());
+        }
+        let destination = PathBuf::from(self.ui.ua.output.trim());
+        Self::validate_output_path(&destination, "output")?;
+        let (pages, tab_id, model) = {
+            let tab = self
+                .active_tab()
+                .ok_or_else(|| "Open a document first.".to_string())?;
+            let indices = crop::parse_pages(&self.ui.ua.pages, tab.model().page_count() as u32)?;
+            let pages = indices.into_iter().map(|index| index + 1).collect();
+            (pages, tab.id(), Box::new(tab.model().clone()))
+        };
+        let title = {
+            let text = self.ui.ua.title.trim();
+            if text.is_empty() {
+                None
+            } else {
+                Some(text.to_string())
+            }
+        };
+        let alts: Vec<String> = self
+            .ui
+            .ua
+            .alts
+            .lines()
+            .map(|line| line.trim().to_string())
+            .collect();
+        let spec = libellus_core::UaSpec {
+            language,
+            title,
+            pages,
+            alts,
+        };
+        let materialisation = {
+            let tab = self
+                .tabs
+                .get(tab_id)
+                .ok_or_else(|| "The document closed while the form was open.".to_string())?;
+            let mut materialisation =
+                Self::tab_materialisation(tab, &self.pending_crops, &self.pending_edits);
+            materialisation.ua = Some(spec);
+            materialisation
+        };
+        let policy = if self.ui.ua.keep_both {
+            CollisionPolicy::KeepBoth
+        } else {
+            CollisionPolicy::Replace
+        };
+        let id = libellus_core::JobId::next();
+        let cancel = CancelToken::new();
+        self.job = Some(RunningJob {
+            id,
+            cancel: cancel.clone(),
+            tab: Some(tab_id),
+            write_back: false,
+        });
+        self.pending_ua = Some(destination.clone());
+        self.ui.ua.running = true;
+        self.ui.ua.notice = None;
+        self.queue(Command::Run {
+            id,
+            job: JobKind::SaveWith {
+                dest: destination,
+                policy,
+                mode: libellus_core::SaveMode::Copy,
+                model,
+                store: self.sources.clone(),
+                materialisation: Box::new(materialisation),
+            },
+            cancel,
+        });
+        Ok(())
+    }
+
     /// Appends the origin path of every open document to the batch's file list.
     ///
     /// Returns how many paths were added. A tab with no file on disk (a new
@@ -5104,6 +5215,7 @@ impl AppState {
                 let running = self.job.take().expect("the id was matched above");
                 let compress_before = self.pending_compress.take();
                 let ocr_pending = self.pending_ocr.take();
+                let ua_pending = self.pending_ua.take();
                 if let Some(scratch) = self.scratch_pngs.remove(&job) {
                     // The job that read this PNG has ended, successfully or not.
                     // Leaving it behind would make every capture a leaked file.
@@ -5168,6 +5280,10 @@ impl AppState {
                     self.ui.ocr.running = false;
                     self.ui.ocr.status = None;
                     self.ui.ocr.notice = notice.clone();
+                }
+                if ua_pending.is_some() {
+                    self.ui.ua.running = false;
+                    self.ui.ua.notice = notice.clone();
                 }
                 if compared {
                     // A comparison that failed has no `ComparePrepared`, so the
@@ -5603,6 +5719,7 @@ impl AppState {
             CommandId::Compress => self.open_tools(ToolKind::Compress, focus),
             CommandId::Batch => self.open_batch(focus),
             CommandId::Ocr => self.open_ocr(focus),
+            CommandId::Ua => self.open_ua(focus),
             CommandId::Metadata => self.open_tools(ToolKind::Metadata, focus),
             CommandId::Sanitise => self.open_tools(ToolKind::Sanitise, focus),
             CommandId::ImportImage => self.open_import(focus),
@@ -8769,5 +8886,67 @@ mod tests {
         assert!(!cleanup.despeckle);
         assert!(cleanup.sharpen);
         assert!(!cleanup.is_empty());
+    }
+
+    #[test]
+    fn queue_ua_writes_a_tagged_copy_with_the_form_values() {
+        let mut state = state_with_a_document();
+        state.open_ua(None);
+        assert_eq!(state.ui.modal, Some(Modal::Ua));
+        assert!(state.ui.ua.output.ends_with("-accessible.pdf"));
+
+        state.ui.ua.output = "accessible.pdf".to_string();
+        state.ui.ua.language = String::new();
+        let error = state.queue_ua().expect_err("missing language");
+        assert!(error.contains("language"), "{error}");
+        assert!(state.job.is_none());
+
+        state.ui.ua.language = "id".to_string();
+        state.ui.ua.title = "Judul".to_string();
+        state.ui.ua.pages = "1".to_string();
+        state.ui.ua.alts = "Satu\n\nDua".to_string();
+        state.queue_ua().expect("queue ua");
+        let commands = state.take_commands();
+        match &commands[0] {
+            Command::Run {
+                job:
+                    JobKind::SaveWith {
+                        materialisation,
+                        mode,
+                        ..
+                    },
+                ..
+            } => {
+                let spec = materialisation.ua.as_ref().expect("ua spec");
+                assert_eq!(spec.language, "id");
+                assert_eq!(spec.title.as_deref(), Some("Judul"));
+                assert_eq!(spec.pages, vec![1]);
+                assert_eq!(
+                    spec.alts,
+                    vec!["Satu".to_string(), String::new(), "Dua".to_string()]
+                );
+                assert_eq!(*mode, libellus_core::SaveMode::Copy);
+            }
+            other => panic!("expected a SaveWith run, got {other:?}"),
+        }
+        assert!(state.ui.ua.running);
+
+        let job = state.job.as_ref().expect("job").id;
+        state.apply_event(Event::JobDone {
+            job,
+            ok: true,
+            code: None,
+            message: Some("Saved accessible.pdf.".to_string()),
+            payload: None,
+        });
+        assert!(state.job.is_none());
+        assert!(!state.ui.ua.running);
+        assert!(state
+            .ui
+            .ua
+            .notice
+            .as_deref()
+            .unwrap_or("")
+            .contains("Saved"));
     }
 }

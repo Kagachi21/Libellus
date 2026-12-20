@@ -1182,6 +1182,7 @@ fn tool_categories() -> Vec<ToolCategory> {
             subtitle: "Pintar & inklusif",
             tools: vec![
                 ToolCard { icon: "🧠", title: "Asisten AI", desc: "Ringkas, tanya, ekstrak", act: || Act::View(View::Ai) },
+                ToolCard { icon: "♿", title: "PDF/UA", desc: "Tag struktur, alt text, urutan baca", act: || Act::Run(CommandId::Ua) },
                 ToolCard { icon: "🖨️", title: "Preflight", desc: "CMYK, resolusi, PDF/A, PDF/X", act: || Act::Run(CommandId::Preflight) },
                 ToolCard { icon: "🖨️", title: "Cetak", desc: "Impose ke lembar siap cetak", act: || Act::Run(CommandId::Print) },
             ],

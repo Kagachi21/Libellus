@@ -1181,6 +1181,40 @@ impl OcrForm {
     }
 }
 
+/// Fields for the PDF/UA tagging dialog.
+///
+/// Alt texts are one per line and are matched to image draws in document
+/// order; an empty line is kept as a missing Alt rather than replaced with a
+/// guess. The output is always a copy: tagging changes the file and must never
+/// replace the source the plan still references.
+#[derive(Debug, Clone)]
+pub struct UaForm {
+    pub language: String,
+    pub title: String,
+    /// 1-based page list; blank means every page.
+    pub pages: String,
+    pub alts: String,
+    pub output: String,
+    pub keep_both: bool,
+    pub running: bool,
+    pub notice: Option<String>,
+}
+
+impl UaForm {
+    pub fn new() -> Self {
+        Self {
+            language: "en".to_string(),
+            title: String::new(),
+            pages: String::new(),
+            alts: String::new(),
+            output: String::new(),
+            keep_both: true,
+            running: false,
+            notice: None,
+        }
+    }
+}
+
 /// The overlays the shell can mount.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Modal {
@@ -1232,6 +1266,8 @@ pub enum Modal {
     /// Make a scanned document searchable with a local language pack
     /// (FR-15…FR-19, FR-108).
     Ocr,
+    /// Structure tags, alt text and a reading-order tree written to a copy.
+    Ua,
     /// Imposition to a print-ready PDF. The OS print dialog is a handoff, not
     /// a driver this application owns.
     Print,
@@ -1444,6 +1480,8 @@ pub struct UiState {
     pub batch: BatchForm,
     /// The OCR dialog's fields and running state (FR-15…FR-19, FR-108).
     pub ocr: OcrForm,
+    /// The PDF/UA dialog's fields and running state.
+    pub ua: UaForm,
     /// The session's notification log behind the topbar bell.
     pub notifications: NotificationCenter,
     pub print: PrintForm,
@@ -1523,6 +1561,7 @@ impl UiState {
             export: ExportForm::new(),
             batch: BatchForm::new(),
             ocr: OcrForm::new(),
+            ua: UaForm::new(),
             notifications: NotificationCenter::default(),
             print: PrintForm::new(),
             preflight: PreflightForm::new(),

@@ -81,6 +81,7 @@ pub enum CommandId {
     Sanitise,
     Tools,
     Ocr,
+    Ua,
     ImportImage,
     ImportOffice,
     ExportText,
@@ -94,7 +95,7 @@ pub enum CommandId {
 impl CommandId {
     /// Every id, so a test can prove the table is complete.
     #[allow(dead_code)]
-    pub const ALL: [CommandId; 58] = [
+    pub const ALL: [CommandId; 59] = [
         CommandId::Open,
         CommandId::Capture,
         CommandId::Scan,
@@ -145,6 +146,7 @@ impl CommandId {
         CommandId::Sanitise,
         CommandId::Tools,
         CommandId::Ocr,
+        CommandId::Ua,
         CommandId::ImportImage,
         CommandId::ImportOffice,
         CommandId::ExportText,
@@ -415,7 +417,7 @@ impl CommandSpec {
 /// A `static` rather than a `const` so `spec` can return a reference into it: a
 /// `const` array is a value, and borrowing one yields a reference into a temporary
 /// that dies at the end of the expression.
-pub static COMMANDS: [CommandSpec; 58] = [
+pub static COMMANDS: [CommandSpec; 59] = [
     CommandSpec {
         id: CommandId::Open,
         label: "Open file",
@@ -845,6 +847,14 @@ pub static COMMANDS: [CommandSpec; 58] = [
         pending: None,
     },
     CommandSpec {
+        id: CommandId::Ua,
+        label: "Make accessible (PDF/UA)",
+        category: Category::Tools,
+        shortcut: None,
+        rule: Rule::NeedsDocument,
+        pending: None,
+    },
+    CommandSpec {
         id: CommandId::ImportImage,
         label: "Import image",
         category: Category::File,
@@ -1041,6 +1051,7 @@ mod tests {
             CommandId::Compress,
             CommandId::Batch,
             CommandId::Ocr,
+            CommandId::Ua,
             CommandId::Metadata,
             CommandId::Sanitise,
             CommandId::Tools,
