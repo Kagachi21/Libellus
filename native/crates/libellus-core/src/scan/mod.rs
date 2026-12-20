@@ -20,6 +20,13 @@ use crate::error::{CoreError, CoreResult, ErrorCode};
 use crate::limits::{EXPORT_DPI_MAX, EXPORT_DPI_MIN};
 use crate::traits::RasterImage;
 
+pub mod clean;
+
+pub use clean::{
+    clean as clean_scan, ScanCleanup, ScanCleanupReport, DESKEW_MAX_DEGREES,
+    SCAN_CLEAN_LIMITATION, SPECKLE_MAX_PIXELS,
+};
+
 #[cfg(target_os = "windows")]
 mod win_wia;
 #[cfg(target_os = "windows")]
@@ -44,7 +51,7 @@ use unwired as backend;
 pub const DEFAULT_SCAN_DPI: u16 = 300;
 
 /// The one honest statement about what a scan is.
-pub const SCAN_LIMITATION: &str = "A scan is one page per call, returned as pixels and written through the images-to-PDF entry point at the requested DPI. The platform's scanner API is named per operating system (WIA, ImageKit, SANE); where it is not wired in this build the command is unavailable with that name and no third-party driver is bundled. Libellus does not correct the scanner's colour, deskew or crop.";
+pub const SCAN_LIMITATION: &str = "A scan is one page per call, returned as pixels and written through the images-to-PDF entry point at the requested DPI. The platform's scanner API is named per operating system (WIA, ImageKit, SANE); where it is not wired in this build the command is unavailable with that name and no third-party driver is bundled. Libellus does not correct the scanner's colour or crop; deskew, despeckle and sharpening are optional steps in the scan dialog before the page is written.";
 
 /// One scanner the platform reports.
 #[derive(Debug, Clone, PartialEq, Eq)]

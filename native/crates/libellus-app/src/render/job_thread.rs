@@ -126,7 +126,18 @@ fn execute(
             dpi,
             policy,
             cache_root,
-        } => images_to_pdf_job(job_id, input, output, *dpi, *policy, cache_root, cancel, events),
+            cleanup,
+        } => images_to_pdf_job(
+            job_id,
+            input,
+            output,
+            *dpi,
+            *policy,
+            cache_root,
+            cleanup,
+            cancel,
+            events,
+        ),
         JobKind::WriteExport { files, note } => {
             write_export(job_id, files, note.as_deref(), cancel, events)
         }
@@ -284,6 +295,7 @@ fn split_to_dir(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn images_to_pdf_job(
     job_id: JobId,
     input: &std::path::Path,
@@ -291,6 +303,7 @@ fn images_to_pdf_job(
     dpi: u16,
     policy: CollisionPolicy,
     cache_root: &std::path::Path,
+    cleanup: &libellus_core::ScanCleanup,
     cancel: &CancelToken,
     events: &EventSink,
 ) -> Event {
@@ -313,7 +326,7 @@ fn images_to_pdf_job(
         Ok(image) => image,
         Err(error) => return failed(job_id, &error),
     };
-    let raster = match image.to_raster() {
+    let mut raster = match image.to_raster() {
         Ok(raster) => raster,
         Err(error) => return failed(job_id, &error),
     };
@@ -326,9 +339,19 @@ fn images_to_pdf_job(
         });
     };
     progress(Progress::new(job_id, Phase::Writing, 0, 1));
+    let mut note: Option<String> = None;
+    if !cleanup.is_empty() {
+        match libellus_core::clean_scan(&raster, cleanup) {
+            Ok((cleaned, report)) => {
+                raster = cleaned;
+                note = Some(report.note());
+            }
+            Err(error) => return failed(job_id, &error),
+        }
+    }
     let result = libellus_core::images_to_pdf(&[raster], dpi, output, policy, cache_root);
     progress(Progress::new(job_id, Phase::Writing, 1, 1));
-    finish(job_id, result, 1)
+    finish_with_note(job_id, result, 1, note.as_deref())
 }
 
 /// FR-109: run the user's converter binary on one Office file.
@@ -630,12 +653,26 @@ fn finish(
     result: Result<Option<Written>, CoreError>,
     page_count: u32,
 ) -> Event {
+    finish_with_note(job_id, result, page_count, None)
+}
+
+/// [`finish`], with an optional parenthetical appended to the saved message —
+/// the scan cleanup note is the one caller that uses it.
+fn finish_with_note(
+    job_id: JobId,
+    result: Result<Option<Written>, CoreError>,
+    page_count: u32,
+    note: Option<&str>,
+) -> Event {
     match result {
         Ok(Some(written)) => Event::JobDone {
             job: job_id,
             ok: true,
             code: None,
-            message: Some(format!("Saved {}.", written.path.display())),
+            message: Some(match note {
+                Some(note) => format!("Saved {} ({note}).", written.path.display()),
+                None => format!("Saved {}.", written.path.display()),
+            }),
             payload: Some(payload(&written, page_count)),
         },
         Ok(None) => Event::JobDone {

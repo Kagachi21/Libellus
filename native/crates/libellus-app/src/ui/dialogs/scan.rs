@@ -5,7 +5,7 @@
 //! never constructs `Renderer` and never writes a PDF of its own.
 
 use eframe::egui;
-use libellus_core::SCAN_LIMITATION;
+use libellus_core::{SCAN_CLEAN_LIMITATION, SCAN_LIMITATION};
 
 use crate::a11y;
 use crate::state::AppState;
@@ -78,6 +78,24 @@ pub fn show(ui: &mut egui::Ui, state: &mut AppState) {
     ui.checkbox(
         &mut state.ui.scan.keep_both,
         "Keep the original if this output name is taken",
+    );
+
+    ui.add_space(theme::SPACE_2);
+    ui.label(egui::RichText::new("Scan cleanup (applied before the PDF page is written)").strong());
+    ui.checkbox(
+        &mut state.ui.scan.clean_deskew,
+        "Deskew — straighten a tilted page",
+    );
+    ui.checkbox(
+        &mut state.ui.scan.clean_despeckle,
+        "Despeckle — remove isolated dark specks",
+    );
+    ui.checkbox(
+        &mut state.ui.scan.clean_sharpen,
+        "Sharpen — unsharp mask on edges",
+    );
+    ui.label(
+        egui::RichText::new(SCAN_CLEAN_LIMITATION).size(theme::TYPE_SMALL),
     );
 
     ui.add_space(theme::SPACE_2);

@@ -1143,6 +1143,7 @@ impl AppState {
                 dpi,
                 policy,
                 cache_root: format::source_cache_dir(),
+                cleanup: libellus_core::ScanCleanup::NONE,
             },
         )
     }
@@ -1171,7 +1172,13 @@ impl AppState {
         let dpi = Self::parse_dpi(&self.ui.capture.dpi)?;
         let scratch = libellus_core::scratch_png("capture");
         libellus_core::capture_to_png(&scratch).map_err(|error| error.user_message())?;
-        self.queue_platform_image(scratch, output, dpi, CollisionPolicy::KeepBoth)?;
+        self.queue_platform_image(
+            scratch,
+            output,
+            dpi,
+            CollisionPolicy::KeepBoth,
+            libellus_core::ScanCleanup::NONE,
+        )?;
         self.ui.capture.notice = None;
         Ok(())
     }
@@ -1195,7 +1202,13 @@ impl AppState {
         } else {
             CollisionPolicy::Replace
         };
-        self.queue_platform_image(scratch, output, dpi, policy)?;
+        self.queue_platform_image(
+            scratch,
+            output,
+            dpi,
+            policy,
+            libellus_core::ScanCleanup::NONE,
+        )?;
         self.ui.import.notice = None;
         Ok(())
     }
@@ -1255,7 +1268,8 @@ impl AppState {
         } else {
             CollisionPolicy::Replace
         };
-        self.queue_platform_image(scratch, output, dpi, policy)?;
+        let cleanup = self.ui.scan.cleanup();
+        self.queue_platform_image(scratch, output, dpi, policy, cleanup)?;
         self.ui.scan.notice = None;
         Ok(())
     }
@@ -1271,6 +1285,7 @@ impl AppState {
         output: PathBuf,
         dpi: u16,
         policy: CollisionPolicy,
+        cleanup: libellus_core::ScanCleanup,
     ) -> Result<(), String> {
         self.queue_tool_job(
             None,
@@ -1280,6 +1295,7 @@ impl AppState {
                 dpi,
                 policy,
                 cache_root: format::source_cache_dir(),
+                cleanup,
             },
         )?;
         if let Some(job) = self.job.as_ref() {
@@ -8737,5 +8753,21 @@ mod tests {
             .expect("notice")
             .contains("glyphs.txt"));
         assert!(state.take_commands().is_empty());
+    }
+
+    #[test]
+    fn scan_cleanup_is_opt_in_and_follows_the_form() {
+        let mut form = crate::state::ui::ScanForm::new();
+        assert!(
+            form.cleanup().is_empty(),
+            "a scan is written as captured unless a step is ticked"
+        );
+        form.clean_deskew = true;
+        form.clean_sharpen = true;
+        let cleanup = form.cleanup();
+        assert!(cleanup.deskew);
+        assert!(!cleanup.despeckle);
+        assert!(cleanup.sharpen);
+        assert!(!cleanup.is_empty());
     }
 }

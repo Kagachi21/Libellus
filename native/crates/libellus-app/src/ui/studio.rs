@@ -1136,7 +1136,7 @@ fn tool_categories() -> Vec<ToolCategory> {
             subtitle: "Teks dari gambar",
             tools: vec![
                 ToolCard { icon: "📷", title: "Scan → Teks", desc: "Searchable & editable", act: || Act::View(View::Ocr) },
-                ToolCard { icon: "✨", title: "Perbaikan Scan", desc: "Deskew, denoise, sharpen", act: || Act::View(View::Ocr) },
+                ToolCard { icon: "✨", title: "Perbaikan Scan", desc: "Deskew, despeckle, sharpen", act: || Act::Run(CommandId::Scan) },
             ],
         },
         ToolCategory {

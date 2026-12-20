@@ -336,12 +336,17 @@ pub enum JobKind {
     /// This is a PDF write, but it is not a plan materialisation: there is no
     /// page to graft. The one entry point still calls `write_document` for the
     /// final file, so no second PDF writer appears here.
+    ///
+    /// `cleanup` runs on the decoded pixels before the page is built. It is
+    /// [`crate::scan::clean::ScanCleanup::NONE`] for capture and image import;
+    /// the scan dialog is where the three steps are opted into.
     ImagesToPdf {
         input: PathBuf,
         output: PathBuf,
         dpi: u16,
         policy: CollisionPolicy,
         cache_root: PathBuf,
+        cleanup: crate::scan::clean::ScanCleanup,
     },
     /// Writes bytes already encoded by the export command on the render thread.
     ///

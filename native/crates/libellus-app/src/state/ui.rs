@@ -677,7 +677,8 @@ impl CaptureForm {
 ///
 /// `devices` is the platform's last answer, not a cached guess. An empty list
 /// with no error is a real answer; a refusal keeps the list from the last
-/// successful refresh and shows why the refresh failed.
+/// successful refresh and shows why the refresh failed. The three cleanup
+/// flags are opt-in: a scan is written as captured unless one is ticked.
 #[derive(Debug, Clone)]
 pub struct ScanForm {
     pub devices: Vec<libellus_core::ScanDevice>,
@@ -685,6 +686,9 @@ pub struct ScanForm {
     pub dpi: String,
     pub output: String,
     pub keep_both: bool,
+    pub clean_deskew: bool,
+    pub clean_despeckle: bool,
+    pub clean_sharpen: bool,
     pub notice: Option<String>,
 }
 
@@ -696,7 +700,19 @@ impl ScanForm {
             dpi: libellus_core::DEFAULT_SCAN_DPI.to_string(),
             output: String::new(),
             keep_both: true,
+            clean_deskew: false,
+            clean_despeckle: false,
+            clean_sharpen: false,
             notice: None,
+        }
+    }
+
+    /// The cleanup steps the scan job will apply before the page is written.
+    pub fn cleanup(&self) -> libellus_core::ScanCleanup {
+        libellus_core::ScanCleanup {
+            deskew: self.clean_deskew,
+            despeckle: self.clean_despeckle,
+            sharpen: self.clean_sharpen,
         }
     }
 }

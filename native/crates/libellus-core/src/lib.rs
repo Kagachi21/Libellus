@@ -62,6 +62,7 @@ pub mod history;
 pub mod image_edit;
 pub mod image_redaction;
 pub mod import;
+mod ink;
 pub mod job;
 pub mod layers;
 pub mod layout;
@@ -198,8 +199,9 @@ pub use redaction::{
     REDACTION_LIMITATION,
 };
 pub use scan::{
-    list_devices as list_scanners, scan_page, write_scanned, ScanDevice, ScanRefusal,
-    DEFAULT_SCAN_DPI, SCAN_LIMITATION,
+    clean_scan, list_devices as list_scanners, scan_page, write_scanned, ScanCleanup,
+    ScanCleanupReport, ScanDevice, ScanRefusal, DEFAULT_SCAN_DPI, DESKEW_MAX_DEGREES,
+    SCAN_CLEAN_LIMITATION, SCAN_LIMITATION, SPECKLE_MAX_PIXELS,
 };
 pub use search::{match_line, match_lines, Hit, HitRange, Query};
 pub use session::{Session, SessionFile};
