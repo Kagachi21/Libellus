@@ -1215,6 +1215,45 @@ impl UaForm {
     }
 }
 
+/// Fields for the cloud connector dialog.
+///
+/// No token lives here. The PKCE verifier and state are kept in `AppState`'s
+/// pending authorization, not in this form and never in `settings.json`.
+#[derive(Debug, Clone)]
+pub struct CloudForm {
+    pub provider: String,
+    pub account: String,
+    pub client_id: String,
+    pub redirect_uri: String,
+    pub tenant: String,
+    pub authorize_url: String,
+    pub code: String,
+    pub state: String,
+    pub upload_path: String,
+    pub download_dir: String,
+    pub entries: Vec<libellus_net::RemoteEntry>,
+    pub notice: Option<String>,
+}
+
+impl CloudForm {
+    pub fn new() -> Self {
+        Self {
+            provider: libellus_net::ProviderKind::GoogleDrive.as_str().to_string(),
+            account: String::new(),
+            client_id: String::new(),
+            redirect_uri: "libellus://callback".to_string(),
+            tenant: String::new(),
+            authorize_url: String::new(),
+            code: String::new(),
+            state: String::new(),
+            upload_path: String::new(),
+            download_dir: String::new(),
+            entries: Vec::new(),
+            notice: None,
+        }
+    }
+}
+
 /// The overlays the shell can mount.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Modal {
@@ -1482,6 +1521,8 @@ pub struct UiState {
     pub ocr: OcrForm,
     /// The PDF/UA dialog's fields and running state.
     pub ua: UaForm,
+    /// The cloud connector dialog's fields. Tokens stay in the keychain seam.
+    pub cloud: CloudForm,
     /// The session's notification log behind the topbar bell.
     pub notifications: NotificationCenter,
     pub print: PrintForm,
@@ -1562,6 +1603,7 @@ impl UiState {
             batch: BatchForm::new(),
             ocr: OcrForm::new(),
             ua: UaForm::new(),
+            cloud: CloudForm::new(),
             notifications: NotificationCenter::default(),
             print: PrintForm::new(),
             preflight: PreflightForm::new(),

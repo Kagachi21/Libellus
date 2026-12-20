@@ -167,7 +167,7 @@ pub fn show(ctx: &egui::Context, state: &mut AppState) {
         ),
         Modal::Connections => (
             "Cloud and services",
-            "Connector prerequisites and the client halves of service features. This surface signs in to nothing and sends nothing.",
+            "Configure a provider, sign in with PKCE, browse and transfer files, then see which service-backed clients still need a service. Nothing is sent until you approve it.",
         ),
         Modal::Shortcuts => (
             "Keyboard shortcuts",
@@ -219,7 +219,7 @@ pub fn show(ctx: &egui::Context, state: &mut AppState) {
                 Modal::Compare => compare::show(ui, state),
                 Modal::DocumentTools => document_tools::show(ui, state),
                 Modal::Assistant => assistant::show(ui, state),
-                Modal::Connections => connections::show(ui),
+                Modal::Connections => connections::show(ui, state),
                 Modal::Shortcuts => shortcuts::show(ui),
                 Modal::Settings => settings::show(ui, &mut state.prefs, &mut open_shortcuts),
                 Modal::Capture => capture::show(ui, state),

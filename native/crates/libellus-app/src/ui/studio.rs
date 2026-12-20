@@ -1772,7 +1772,7 @@ fn cloud_view(ui: &mut egui::Ui, state: &mut AppState, dark: bool) {
         &p,
         "👥",
         "Aktivitas Tim",
-        "Kolaborasi cloud membutuhkan konektor yang terhubung. Buka \"Cloud and services\" untuk melihat prasyarat tiap penyedia; aplikasi ini tidak mengirim data tanpa persetujuan Anda.",
+        "Buka \"Cloud and services\" untuk memasang client id penyedia, masuk dengan PKCE, lalu mengambil atau mengunggah file. Build bawaan belum menghubungkan transport dan keychain; aplikasi ini tidak mengirim data tanpa persetujuan Anda.",
     );
     if let Some(a) = act {
         apply(state, a);

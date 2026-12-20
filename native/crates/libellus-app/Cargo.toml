@@ -5,6 +5,13 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
+# The default window stays socket-free and keychain-free, as `ARCHITECTURE.md`
+# §11 records. `--features cloud` links the two opt-in `libellus-net` backends
+# (system curl and the OS credential store); no Cargo HTTP client is added.
+[features]
+default = []
+cloud = ["libellus-net/os-client", "libellus-net/os-keychain"]
+
 [dependencies]
 libellus-core = { path = "../libellus-core" }
 # `libellus-render` now carries `pdfium-render` (T-06), so naming it adds that
@@ -31,6 +38,9 @@ egui = { workspace = true }
 # `[workspace.dependencies]`.
 serde = { workspace = true }
 serde_json = { workspace = true }
+# OAuth PKCE verifiers need real entropy. The version is already pinned once in
+# the workspace, so this adds no version decision of its own.
+getrandom = { workspace = true }
 
 # FR-115: the web target's picker only. The section is scoped to wasm32, so
 # the desktop build does not gain a single dependency from it.

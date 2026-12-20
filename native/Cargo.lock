@@ -1870,6 +1870,7 @@ version = "0.1.0"
 dependencies = [
  "eframe",
  "egui",
+ "getrandom 0.2.17",
  "js-sys",
  "libellus-certstore",
  "libellus-core",

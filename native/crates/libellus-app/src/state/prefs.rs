@@ -139,6 +139,10 @@ pub struct CloudConnectorSetting {
     pub client_id: String,
     #[serde(default)]
     pub tenant: Option<String>,
+    /// The redirect URI registered with the provider. It is a setting, never
+    /// token material; this build does not run a local redirect listener.
+    #[serde(default)]
+    pub redirect_uri: String,
     #[serde(default)]
     pub enabled: bool,
 }
@@ -193,6 +197,10 @@ pub struct Settings {
     pub import_converter: Option<PathBuf>,
     #[serde(default)]
     pub cloud_connectors: Vec<CloudConnectorSetting>,
+    /// The last account name used for a connector. Not a token: the account is
+    /// the key the OS keychain uses, and is safe to remember in preferences.
+    #[serde(default)]
+    pub cloud_account: Option<String>,
     #[serde(default)]
     pub recents: Vec<RecentEntry>,
 }
@@ -218,6 +226,7 @@ impl Default for Settings {
             ocr_model_dir: None,
             import_converter: None,
             cloud_connectors: Vec::new(),
+            cloud_account: None,
             recents: Vec::new(),
         }
     }
@@ -490,6 +499,7 @@ mod tests {
             provider: "sharepoint".to_string(),
             client_id: "sp-client".to_string(),
             tenant: Some("contoso.onmicrosoft.com".to_string()),
+            redirect_uri: "libellus://callback".to_string(),
             enabled: false,
         };
         assert!(sharepoint
@@ -501,6 +511,7 @@ mod tests {
             provider: "adobe_document_cloud".to_string(),
             client_id: "adobe-client".to_string(),
             tenant: None,
+            redirect_uri: String::new(),
             enabled: false,
         };
         assert!(adobe

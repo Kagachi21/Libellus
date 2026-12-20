@@ -67,6 +67,7 @@ use crate::state::ui::{
 use crate::ui::dialogs::crop;
 use crate::ui::tabs::{StagedMarks, Tab, TabId, Tabs};
 
+pub mod cloud;
 pub mod notifications;
 pub mod prefs;
 pub mod ui;
@@ -236,6 +237,11 @@ pub struct AppState {
     /// The batch in flight (FR-70). The app drives it one file at a time; the
     /// rows it has collected live in `ui.batch.results` once the batch ends.
     batch_run: Option<BatchRun>,
+    /// The one transport and token store for the window. Neither is serialised.
+    pub cloud_runtime: cloud::CloudRuntime,
+    /// The authorization attempt whose PKCE verifier and state are held in
+    /// memory until the pasted code is redeemed. Never shown in the form.
+    pub pending_cloud_auth: Option<cloud::CloudAuth>,
 }
 
 /// The batch in flight: which files remain, which one is being processed and
@@ -287,6 +293,8 @@ impl AppState {
             pending_ocr: None,
             pending_ua: None,
             batch_run: None,
+            cloud_runtime: cloud::CloudRuntime::default(),
+            pending_cloud_auth: None,
         }
     }
 
@@ -1596,6 +1604,10 @@ impl AppState {
 
     /// Opens the read-only connector and service-client surface.
     pub fn open_connections(&mut self, focus: Option<egui::Id>) {
+        let kind = cloud::parse_provider(&self.ui.cloud.provider)
+            .unwrap_or(libellus_net::ProviderKind::GoogleDrive);
+        self.select_cloud_provider(kind);
+        self.ui.cloud.notice = None;
         self.ui.open_modal(Modal::Connections, focus);
     }
 
